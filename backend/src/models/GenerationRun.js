@@ -337,7 +337,7 @@ const generationRunSchema = new mongoose.Schema({
   generationScope: { type: String, enum: ["frontend-only", "mern", "unknown"], default: "unknown" },
   startedAt: { type: Date, required: true },
   endedAt: { type: Date, default: null },
-  status: { type: String, enum: ["running", "completed", "failed", "cancelled", "superseded"], required: true },
+  status: { type: String, enum: ["running", "completed", "failed", "cancelled", "superseded", "continued"], required: true },
   finalOutcome: { type: finalOutcomeSchema, default: () => ({}) },
   summary: { type: summarySchema, default: () => ({}) },
   diagnostics: {

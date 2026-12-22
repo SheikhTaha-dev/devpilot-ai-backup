@@ -642,7 +642,7 @@ function responsiveGridOverflowIssues(css, smallestViewport) {
   return issues.slice(0, 8);
 }
 
-function responsiveFlexOverflowIssues(source, css, smallestViewport) {
+function responsiveFlexOverflowIssues(sources, css, smallestViewport) {
   const blocks = cssRuleBlocks(css);
   const mobileBlocks = responsiveMediaRuleBlocks(css, smallestViewport);
   const selectorClasses = (selector) => selector.match(/\.[A-Za-z_][\w-]*/g)?.map((value) => value.slice(1)) || [];
@@ -659,11 +659,30 @@ function responsiveFlexOverflowIssues(source, css, smallestViewport) {
     const match = body.match(/\b(?:gap|column-gap)\s*:\s*(\d+(?:\.\d+)?)px\b/i);
     return match ? Number(match[1]) : 0;
   };
-  const staticClassCount = (className) => {
-    const escaped = className.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
-    const pattern = new RegExp("className\\s*=\\s*(?:\"[^\"]*\\b" + escaped + "\\b[^\"]*\"|'[^']*\\b" + escaped + "\\b[^']*')", "gi");
-    return [...source.matchAll(pattern)].length;
+  // A fixed minimum constrains siblings in the same flex container. Counting
+  // occurrences across unrelated pages gives a fictitious width.
+  const rows = new Map();
+  const classes = (node) => {
+    const value = node.openingElement?.attributes.find((attr) => attr.name?.name === "className")?.value;
+    const literal = value?.type === "JSXExpressionContainer" ? value.expression : value;
+    return literal?.type === "StringLiteral" ? literal.value.split(/\s+/).filter(Boolean) : [];
   };
+  for (const moduleSource of sources) {
+    const ast = parseFrontendComposition(moduleSource);
+    if (!ast) continue;
+    walkFrontendAst(ast, (node) => {
+      if (node.type !== "JSXElement") return;
+      const counts = new Map();
+      for (const child of node.children) {
+        for (const name of new Set(classes(child))) counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      for (const parent of classes(node)) {
+        if (!rows.has(parent)) rows.set(parent, new Map());
+        const maxima = rows.get(parent);
+        for (const [name, count] of counts) maxima.set(name, Math.max(count, maxima.get(name) || 0));
+      }
+    });
+  }
   const hasMobileAdaptation = (selector) => mobileBlocks.some((block) => sameSelector(block.selector, selector)
     && (/\bflex-wrap\s*:\s*wrap(?:-reverse)?\b/i.test(block.body)
       || /\bflex-direction\s*:\s*column\b/i.test(block.body)
@@ -689,7 +708,7 @@ function responsiveFlexOverflowIssues(source, css, smallestViewport) {
     });
     for (const child of childRules) {
       const childClass = selectorClasses(child.selector).find((className) => !parentClasses.includes(className));
-      const childCount = childClass ? staticClassCount(childClass) : 0;
+      const childCount = parentClasses.reduce((maximum, name) => Math.max(maximum, rows.get(name)?.get(childClass) || 0), 0);
       const itemMinimum = fixedChildMinimum(child.body);
       if (!childClass || childCount < 2 || !Number.isFinite(itemMinimum)) continue;
       const gap = fixedGap(parent.body);
@@ -1021,7 +1040,7 @@ function responsiveQualityIssues(source, css, devices, metadata = {}) {
   }
   if (selected.some((device) => device !== "Desktop")) {
     issues.push(...responsiveGridOverflowIssues(css, smallestViewport));
-    issues.push(...responsiveFlexOverflowIssues(source, css, smallestViewport));
+    issues.push(...responsiveFlexOverflowIssues(metadata.moduleSources || [source], css, smallestViewport));
     issues.push(...responsivePositioningOverlapIssues(source, css, smallestViewport));
     issues.push(...responsiveImageDistortionIssues(source, css, smallestViewport));
     issues.push(...responsiveTypographyIssues(source, css, smallestViewport));
@@ -1297,6 +1316,11 @@ function staticRouteAttributeValue(attribute) {
   return expression?.type === "StringLiteral" ? expression.value : null;
 }
 
+function isTransparentWrapper(binding) {
+  return (binding?.source === "react" && ["StrictMode", "Fragment"].includes(binding.importedName))
+    || (binding?.source === "react-router-dom" && ["BrowserRouter", "HashRouter", "MemoryRouter"].includes(binding.importedName));
+}
+
 function hasSupportedReactRouterBinding(analysis, localName, importedName) {
   const binding = analysis?.imports?.get(localName);
   return binding?.source === "react-router-dom" && binding.importedName === importedName;
@@ -1478,6 +1502,68 @@ function routeElementChildResolutions(children, ownerAnalysis, analyses, seen, e
   return results;
 }
 
+// Some pages assign the view in a complete if/else chain and render that
+// variable once. Require JSX in every branch, a concrete default view and
+// no intervening statements that could change the selected content.
+function assignedPageView(node, analysis, analyses) {
+  const body = node.body?.body;
+  if (!Array.isArray(body) || body.length < 3) return null;
+  const [slot, branch, result] = body.slice(-3);
+  if (slot.kind !== "let" || slot.declarations.length !== 1 || slot.declarations[0].init
+    || branch.type !== "IfStatement" || result.type !== "ReturnStatement") return null;
+  const name = slot.declarations[0].id.name;
+  const root = result.argument;
+  if (!name || root?.type !== "JSXElement" || !["div", "main", "section"].includes(jsxIdentifierName(root.openingElement.name))
+    || root.openingElement.attributes.some((a) => a.type === "JSXSpreadAttribute" || ["hidden", "dangerouslySetInnerHTML"].includes(a.name?.name))) return null;
+  const children = root.children.filter((n) => n.type !== "JSXText" || n.value.trim());
+  if (children.length !== 1 || children[0].expression?.type !== "Identifier" || children[0].expression.name !== name
+    || body.slice(0, -3).some((item) => !["VariableDeclaration", "ExpressionStatement"].includes(item.type))) return null;
+  function assignment(statement) {
+    const items = statement?.type === "BlockStatement" ? statement.body : [statement];
+    if (items.slice(0, -1).some((item) => item.kind !== "const")) return null;
+    const expr = items.at(-1)?.expression;
+    return expr?.type === "AssignmentExpression" && expr.operator === "=" && expr.left.name === name
+      && ["JSXElement", "JSXFragment"].includes(expr.right.type) ? expr.right : null;
+  }
+  let current = branch;
+  while (current?.type === "IfStatement") {
+    const view = assignment(current.consequent);
+    const tag = jsxIdentifierName(view?.openingElement?.name);
+    if (!tag || componentResolution(analysis, tag, analyses).status !== "resolved") return null;
+    current = current.alternate;
+  }
+  return assignment(current);
+}
+
+// Resolve the base URL of a page with query-driven subviews. Both get()
+// and has() are falsy when the requested URL has no query string.
+function basePageReturn(resolved) {
+  const { node, analysis } = resolved;
+  const direct = supportedComponentReturn(node);
+  if (direct.status === "resolved" || node.body?.type !== "BlockStatement") return direct;
+  const statements = node.body.body;
+  const index = statements.findIndex((item) => item.type === "IfStatement");
+  const guard = statements[index];
+  if (!guard || guard.alternate || guard.consequent.type !== "ReturnStatement"
+    || guard.consequent.argument?.type !== "JSXElement") return direct;
+  const declaration = statements.slice(0, index).flatMap((item) =>
+    item.type === "VariableDeclaration" && item.kind === "const" ? item.declarations : []
+  ).find(({ id, init }) => id.type === "ArrayPattern" && id.elements[0]?.type === "Identifier"
+    && init?.type === "CallExpression" && !init.arguments.length && init.callee.type === "Identifier"
+    && hasSupportedReactRouterBinding(analysis, init.callee.name, "useSearchParams")
+    && !functionScopeBindsName(node, init.callee.name));
+  if (!declaration || !statements.slice(0, index).every((item) => item.type === "VariableDeclaration")) return direct;
+  const name = declaration.id.elements[0].name;
+  const absent = (test) => test.type === "LogicalExpression" && test.operator === "||"
+    ? absent(test.left) && absent(test.right)
+    : test.type === "CallExpression" && test.callee.type === "MemberExpression"
+      && !test.callee.computed && test.callee.object.name === name
+      && ["has", "get"].includes(test.callee.property.name) && test.arguments.length === 1
+      && test.arguments[0].type === "StringLiteral";
+  if (!absent(guard.test) || bindingIsMutated(node, name)) return direct;
+  return supportedComponentReturn({ ...node, body: { ...node.body, body: statements.filter((item) => item !== guard) } });
+}
+
 function routeElementResolution(expression, ownerAnalysis, analyses, seen = new Set(), evidence = null) {
   if (!expression || expression.type === "NullLiteral"
     || (expression.type === "BooleanLiteral" && expression.value === false)) {
@@ -1505,6 +1591,12 @@ function routeElementResolution(expression, ownerAnalysis, analyses, seen = new 
     return { status: "inconclusive" };
   }
   if (/^[a-z]/.test(elementName)) {
+    const slot = expression.children.filter((item) => item.type !== "JSXText" || item.value.trim());
+    if (elementName === "div" && slot.length === 1 && slot[0].type === "JSXElement"
+      && expression.openingElement.attributes.every((attr) => attr.name?.name === "className" && attr.value?.type === "StringLiteral")
+      && /^[A-Z]/.test(jsxIdentifierName(slot[0].openingElement.name) || "")) {
+      return routeElementResolution(slot[0], ownerAnalysis, analyses, seen, evidence);
+    }
     const childResults = routeElementChildResolutions(
       expression.children,
       ownerAnalysis,
@@ -1553,7 +1645,8 @@ function routeElementResolution(expression, ownerAnalysis, analyses, seen = new 
     addRenderedCompositionAmbiguity(evidence, "COMPONENT_CYCLE_UNSUPPORTED", resolved.analysis.path, elementName, "Rendered component cycle could not be resolved safely.");
     return { status: "inconclusive" };
   }
-  const returned = supportedComponentReturn(resolved.node);
+  const assigned = assignedPageView(resolved.node, resolved.analysis, analyses);
+  const returned = assigned ? { status: "resolved", expression: assigned } : basePageReturn(resolved);
   if (returned.status !== "resolved") {
     addRenderedCompositionAmbiguity(evidence, "COMPONENT_RETURN_UNSUPPORTED", resolved.analysis.path, elementName, "Component does not have one supported direct JSX return.");
     return { status: "inconclusive" };
@@ -1621,6 +1714,59 @@ function jsxContainsComposition(expression) {
   return found;
 }
 
+// Only follow children through a local, unconditional React context provider.
+// A component name or a Provider suffix alone is not evidence of rendering.
+// Follow unconditional child slots through fragments and ordinary layout tags. Traverse the shell
+// separately so sibling components still participate in route analysis.
+function forwardsLayoutChildren(resolution) {
+  if (resolution.status !== "resolved") return false;
+  const { node } = resolution;
+  const props = node.params?.[0];
+  if (props?.type !== "ObjectPattern" || props.properties.length !== 1
+    || !props.properties[0].shorthand || props.properties[0].value?.name !== "children"
+    || bindingIsMutated(node, "children")) return false;
+  const returned = supportedComponentReturn(node);
+  function slots(element) {
+    if (element.type === "JSXExpressionContainer") {
+      return Number(element.expression.type === "Identifier" && element.expression.name === "children");
+    }
+    if (element.type !== "JSXFragment") {
+      if (element.type !== "JSXElement" || !["div", "main", "section", "article"].includes(jsxIdentifierName(element.openingElement.name))) return 0;
+      if (element.openingElement.attributes.some((a) => a.type === "JSXSpreadAttribute"
+        || ["dangerouslySetInnerHTML", "hidden", "children"].includes(a.name?.name))) return 0;
+    }
+    return element.children.reduce((count, child) => count + slots(child), 0);
+  }
+  return returned.status === "resolved" && slots(returned.expression) === 1;
+}
+
+function forwardsContextChildren(resolution) {
+  if (resolution.status !== "resolved") return false;
+  const { node, analysis } = resolution;
+  const props = node.params?.[0];
+  if (props?.type !== "ObjectPattern" || props.properties.length !== 1
+    || !props.properties[0].shorthand || props.properties[0].value?.name !== "children") return false;
+  const returned = supportedComponentReturn(node);
+  const jsx = returned.expression;
+  const tag = jsx?.openingElement?.name;
+  if (returned.status !== "resolved" || tag?.type !== "JSXMemberExpression"
+    || tag.property.name !== "Provider" || tag.object.type !== "JSXIdentifier") return false;
+  const children = jsx.children.filter((child) => child.type !== "JSXText" || child.value.trim());
+  if (children.length !== 1 || children[0].expression?.type !== "Identifier"
+    || children[0].expression.name !== "children") return false;
+  const name = tag.object.name;
+  if (functionScopeBindsName(node, name) || bindingIsMutated(analysis.ast, name) || bindingIsMutated(node, "children")) return false;
+  return analysis.ast.program.body.some((statement) => {
+    const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    return declaration?.type === "VariableDeclaration" && declaration.kind === "const"
+      && declaration.declarations.some(({ id, init }) => {
+        if (id.name !== name || init?.type !== "CallExpression" || init.callee.type !== "Identifier") return false;
+        const binding = analysis.imports.get(init.callee.name);
+        return binding?.source === "react" && binding.importedName === "createContext";
+      });
+  });
+}
+
 function inspectReturnedJsx(expression, ownerAnalysis, analyses, evidence = null, ownerComponentName = null) {
   const routes = [];
   const renderedComponents = new Set();
@@ -1683,14 +1829,25 @@ function inspectReturnedJsx(expression, ownerAnalysis, analyses, evidence = null
       return;
     }
     const binding = ownerAnalysis.imports.get(name);
-    const transparentRouter = binding?.source === "react-router-dom"
-      && ["BrowserRouter", "HashRouter", "MemoryRouter"].includes(binding.importedName);
-    if (/^[a-z]/.test(name) || transparentRouter) {
+    const routerLink = hasSupportedReactRouterBinding(ownerAnalysis, name, "Link")
+      || hasSupportedReactRouterBinding(ownerAnalysis, name, "NavLink");
+    if (/^[a-z]/.test(name) || isTransparentWrapper(binding) || (routerLink && !state.insideRoutes)) {
       for (const child of node.children || []) visit(child, state);
       return;
     }
     if (/^[A-Z]/.test(name)) {
+      const wrapper = componentResolution(ownerAnalysis, name, analyses);
+      if (node.children.length && forwardsContextChildren(wrapper)) {
+        recordRenderedComponent(evidence, wrapper, name);
+        for (const child of node.children) visit(child, state);
+        return;
+      }
       renderedComponents.add(name);
+      if (!state.insideRoutes && node.children.length && forwardsLayoutChildren(wrapper)
+        && !opening.attributes.some((attr) => attr.type === "JSXSpreadAttribute" || attr.name?.name === "children")) {
+        for (const child of node.children) visit(child, state);
+        return;
+      }
       if ((node.children || []).some((child) => containsUnsupportedRouteSyntax(child) || jsxContainsComposition(child))) {
         addRenderedCompositionAmbiguity(evidence, "UNSUPPORTED_COMPONENT_CHILD_COMPOSITION", ownerAnalysis.path, name, "Component children contain unsupported nested composition.");
         ambiguous = true;
@@ -2614,14 +2771,115 @@ function inspectRenderedJsxRequests(expression, target, state) {
       return;
     }
     const binding = target.analysis.imports.get(name);
-    const transparentRouter = binding?.source === "react-router-dom"
-      && ["BrowserRouter", "HashRouter", "MemoryRouter"].includes(binding.importedName);
     if (/^[a-z]/.test(name)) inspectRenderedEventAttributes(opening, target, state);
-    if (/^[a-z]/.test(name) || transparentRouter) {
+    if (/^[a-z]/.test(name) || isTransparentWrapper(binding)) {
       for (const child of node.children || []) visit(child, routeState);
     }
   };
   visit(expression);
+}
+
+// A dynamic UI subtree cannot hide a supported request if every source module
+// parses and the entire frontend has no request primitives or API destinations.
+function isClientOnlyRouteTree(sourceFiles, composition) {
+  if (!composition.routes.some((route) => route.status === "implemented")) return false;
+  const uiAmbiguities = new Set(["UNSUPPORTED_ROUTE_COMPOSITION", "UNSUPPORTED_NATIVE_ELEMENT_CHILD", "COMPONENT_RESOLUTION_INCONCLUSIVE"]);
+  if (composition.evidence.ambiguities.some((item) => !uiAmbiguities.has(item.code))) return false;
+  const modules = new Map(sourceFiles.filter((file) => /^frontend\/.*\.[cm]?[jt]sx?$/i.test(file.path))
+    .map((file) => [file.path, file.content]));
+  for (const [filePath, source] of modules) {
+    if (/\b(?:fetch|axios|XMLHttpRequest|WebSocket|EventSource|sendBeacon|action|formAction|require|eval)\b|\/api\b|\bimport\s*\(/i.test(source)) return false;
+    const analysis = frontendComponentAnalysis(filePath, source, modules);
+    if (!analysis || containsRequestLikeCall(analysis.ast, analysis)) return false;
+    for (const node of analysis.ast.program.body) {
+      if (!node.source) continue;
+      const specifier = node.source.value;
+      if (!resolveImportPath(filePath, specifier, modules) && !specifier.endsWith(".css")
+        && !["react", "react-dom/client", "react-router-dom", "lucide-react"].includes(specifier)) return false;
+    }
+  }
+  return modules.size > 0;
+}
+
+// A shared API module may sit behind context or hook calls. For route
+// compatibility only, inventory every direct fetch in the source tree. This
+// over-approximates calls and does not establish that a feature is reachable.
+// A locally declared helper returning only { signal } cannot override method.
+// Reject shadowing, aliases, other keys, unknown spreads and reassignment.
+function signalOnlySpread(property, ast) {
+  const call = property.argument;
+  if (property.type !== "SpreadElement" || call?.type !== "CallExpression" || call.callee.type !== "Identifier") return false;
+  const name = call.callee.name;
+  const fn = ast.program.body.find((n) => n.type === "FunctionDeclaration" && n.id?.name === name);
+  if (!fn || fn.async || fn.generator || fn.body.body.length !== 1 || bindingIsMutated(ast, name)) return false;
+  const [statement] = fn.body.body;
+  if (statement.type !== "ReturnStatement" || statement.argument?.type !== "ObjectExpression"
+    || statement.argument.properties.length !== 1) return false;
+  const [field] = statement.argument.properties;
+  if (field.type !== "ObjectProperty" || field.computed || field.key.name !== "signal") return false;
+  const knownCalls = new Set();
+  walkFrontendAst(ast, (n) => {
+    if (n.type === "CallExpression" && n.callee.name === name) knownCalls.add(n.callee);
+  });
+  let unsafe = false;
+  walkFrontendAst(ast, (n) => {
+    if (n.type === "Identifier" && n.name === name && n !== fn.id && n !== call.callee) {
+      // Multiple direct invocations are fine, other bindings are not.
+      if (!knownCalls.has(n)) unsafe = true;
+    }
+  });
+  return !unsafe;
+}
+
+function staticModuleRequests(files, composition, state) {
+  if (!composition.routes.some((route) => route.status === "implemented")
+    || composition.evidence.ambiguities.some(({ code }) =>
+      !["UNSUPPORTED_NATIVE_ELEMENT_CHILD", "COMPONENT_RESOLUTION_INCONCLUSIVE",
+        "UNSUPPORTED_ROUTE_COMPOSITION", "COMPONENT_RETURN_UNSUPPORTED", "UNRESOLVED_NATIVE_ELEMENT_CHILD",
+        "UNSUPPORTED_JSX_EXPRESSION"].includes(code))) return false;
+  const { byPath, reached, unresolved } = findReachableFrontendFiles(files);
+  if (unresolved.length) return false;
+  const calls = [];
+  for (const [filePath, source] of byPath) {
+    if (!/^frontend\/.*\.[cm]?[jt]sx?$/i.test(filePath)) continue;
+    if (/\b(?:axios|XMLHttpRequest|WebSocket|EventSource|sendBeacon|eval)\b|\bimport\s*\(/i.test(source)) return false;
+    const analysis = frontendComponentAnalysis(filePath, source, byPath);
+    if (!analysis || !requestBindingIsSafe(analysis, null, null, "fetch")) return false;
+    for (const node of analysis.ast.program.body) {
+      const specifier = node.source?.value;
+      if (filePath === "frontend/vite.config.js" && !reached.has(filePath) && ["vite", "@vitejs/plugin-react"].includes(specifier)) continue;
+      if (specifier && !resolveImportPath(filePath, specifier, byPath)
+        && !["react", "react-dom/client", "react-router-dom", "lucide-react"].includes(specifier)) return false;
+    }
+    let references = 0;
+    let unsupported = false;
+    const start = calls.length;
+    walkFrontendAst(analysis.ast, (node) => {
+      if (node.type === "JSXOpeningElement" && /^[a-z]/.test(jsxIdentifierName(node.name) || "")
+        && node.attributes.some((attr) => /^(?:action|formAction)$/i.test(attr.name?.name))) unsupported = true;
+      const kind = requestLikeCall(node, analysis);
+      if ((kind && kind !== "fetch") || (node.type === "Identifier" && node.name === "require")) unsupported = true;
+      if (node.type === "Identifier" && node.name === "fetch") references++;
+      if (node.type !== "CallExpression" || node.callee.type !== "Identifier" || node.callee.name !== "fetch") return;
+      const url = node.arguments[0];
+      // Substitution is safe only after the query separator.
+      const prefix = url?.type === "TemplateLiteral" ? url.quasis[0].value.cooked : null;
+      const path = url?.type === "StringLiteral" ? url.value.split("?")[0]
+        : prefix?.includes("?") ? prefix.split("?")[0] : null;
+      const [target, options] = node.arguments;
+      const method = node.arguments.length === 2 && options.type === "ObjectExpression"
+        ? fetchMethod([target, { ...options, properties: options.properties.filter((property) => !signalOnlySpread(property, analysis.ast)) }])
+        : fetchMethod(node.arguments);
+      if (!path || !/^\/api(?:\/[a-zA-Z0-9_-]+)+$/.test(path) || method.status !== "resolved"
+        || !reached.has(filePath) || !/\.[cm]?[jt]s$/.test(filePath)) return;
+      calls.push({ node, analysis, method: method.method, path });
+    });
+    if (unsupported || references !== calls.length - start || references !== (source.match(/\bfetch\b/g) || []).length) return false;
+  }
+  for (const { node, analysis, method, path } of calls) {
+    addFrontendRequest(state, node, { analysis }, { type: "module" }, method, path, "fetch");
+  }
+  return calls.length > 0;
 }
 
 function collectFrontendRequestFacts(sourceFiles, frontendEntrypoint) {
@@ -2644,7 +2902,13 @@ function collectFrontendRequestFacts(sourceFiles, frontendEntrypoint) {
     const returned = supportedComponentReturn(target.node);
     if (returned.status === "resolved") inspectRenderedJsxRequests(returned.expression, target, state);
   }
-  for (const ambiguity of composition.evidence.ambiguities) {
+  const onlyForwardedHandlers = state.ambiguities.every((issue) =>
+    issue.code === "UNRESOLVED_EVENT_HANDLER" && issue.reason === "The directly attached handler is shadowed-handler-parameter.");
+  const requestsAccountedFor = !state.requests.length && onlyForwardedHandlers && composition.evidence.ambiguities.length > 0
+    && ((!state.ambiguities.length && isClientOnlyRouteTree(sourceFiles, composition))
+      || staticModuleRequests(sourceFiles, composition, state));
+  if (requestsAccountedFor) state.ambiguities.length = 0;
+  for (const ambiguity of requestsAccountedFor ? [] : composition.evidence.ambiguities) {
     addFrontendRequestAmbiguity(state, {
       code: ambiguity.code,
       filePath: ambiguity.filePath,
@@ -2660,7 +2924,7 @@ function collectFrontendRequestFacts(sourceFiles, frontendEntrypoint) {
     frontendEntrypoint: composition.evidence.frontendEntrypoint,
     requests: state.requests,
     ambiguities: state.ambiguities,
-    complete: !composition.ambiguous && state.ambiguities.length === 0,
+    complete: (requestsAccountedFor || !composition.ambiguous) && state.ambiguities.length === 0,
   };
 }
 
@@ -2677,6 +2941,23 @@ function findRequestedPageCompletionIssues(sourceFiles, requestedPages, frontend
 
   if (options.requirePageEvidence === true && pages.length > 1
     && (!hasRouteDeclaration || hasAmbiguousRouteDeclaration)) {
+    // A catch-all or dynamic sibling can make the overall tree inconclusive.
+    // Only accept direct, distinct page imports mounted at the requested paths.
+    const matchedPaths = new Set();
+    const matchedFiles = new Set();
+    const allPagesMounted = pages.every((page) => {
+      const candidates = requestedPageRouteCandidates(page);
+      const matches = routes.filter((entry) => candidates.includes(entry.route));
+      if (matches.length !== 1) return false;
+      const entry = matches[0];
+      if (entry.status !== "implemented" || entry.reason !== "imported-component" || !entry.elementPath
+        || matchedPaths.has(entry.route) || matchedFiles.has(entry.elementPath)) return false;
+      matchedPaths.add(entry.route);
+      matchedFiles.add(entry.elementPath);
+      return true;
+    });
+    if (allPagesMounted) return [];
+
     const renderedEvidence = options.renderedCompositionEvidence;
     const associatedPageNames = new Set((Array.isArray(renderedEvidence?.pageAssociations)
       ? renderedEvidence.pageAssociations
@@ -3562,6 +3843,7 @@ function validateFrontendQuality(files, options = {}) {
   }
 
   issues.push(...responsiveQualityIssues(source, css, options.devices, {
+    moduleSources: sourceFiles.map((path) => byPath.get(path) || ""),
     navigationComponentPath,
     navigationStylesheetPath,
     navigationSelector,

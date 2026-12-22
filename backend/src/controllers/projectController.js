@@ -189,7 +189,15 @@ const ALLOWED_REQUIREMENT_FIELDS = [
 ];
 
 const isValidProjectId = (id) => mongoose.Types.ObjectId.isValid(id);
-const GENERATION_LEASE_MS = 15 * 60 * 1000;
+function generationStaleBefore(budgetMs) {
+  // Long local builds can outlive the normal lease. Allow time for persistence too.
+  return new Date(Date.now() - Math.max(15 * 60 * 1000, budgetMs + 30000));
+}
+
+function hasExpiredGeneration(project, staleBefore) {
+  const startedAt = project.generationStartedAt ?? project.updatedAt;
+  return project.generationStatus === "generating" && startedAt != null && startedAt < staleBefore;
+}
 const FOLLOW_UP_MAX_LENGTH = 12000;
 const MAX_CONVERSATION_MESSAGES = 100;
 const MAX_FOLLOW_UP_CONTEXT_MESSAGES = 20;
@@ -455,6 +463,12 @@ const getProject = async (req, res) => {
         success: false,
         message: "Project not found.",
       });
+    }
+
+    // Report retry eligibility without writing during a read or clearing the run guard.
+    if (project.generationStatus === "generating" && hasExpiredGeneration(project, generationStaleBefore(getGenerationBudgetMs()))) {
+      project.generationStatus = "failed";
+      project.generationError = "Generation stopped responding. You can retry without losing saved files.";
     }
 
     return res.status(200).json({
@@ -825,6 +839,14 @@ const deleteProject = async (req, res) => {
   }
 };
 
+class GenerationCheckpoint extends Error {
+  constructor(state, total) {
+    super("Validated generation step completed.");
+    this.state = state;
+    this.total = total;
+  }
+}
+
 const generateProjectForUser = async (req, res) => {
   const generationId = randomUUID();
   const { id } = req.params;
@@ -889,9 +911,20 @@ const generateProjectForUser = async (req, res) => {
     });
     if (!checkedRequirements.valid) return requirementsValidationResponse(res, checkedRequirements);
     generationStage = "claim-generation";
-    const staleBefore = new Date(Date.now() - GENERATION_LEASE_MS);
-    claimedProject = await Project.findOneAndUpdate(
-      {
+    const staleBefore = generationStaleBefore(configuredGenerationBudgetMs);
+    const resumable = Boolean(process.env.VERCEL && req.body?.resumable === true);
+    const resume = resumable && req.body?.continueFrom;
+    // Only explicit retries of failed jobs or expired leases may reuse a saved prefix.
+    const restore = resume || (resumable && ["failed", "generating"].includes(project.generationStatus));
+    if (resume && (typeof resume !== "string" || !/^[a-f0-9-]{36}$/i.test(resume))) {
+      return res.status(400).json({ success: false, message: "Invalid generation cursor." });
+    }
+    const claim = Project.findOneAndUpdate(
+      resume ? {
+        _id: id, user: req.userId, generationStatus: "generating", generationRunId: resume,
+        generationClientRequestId: clientRequestId, generationCheckpoint: { $exists: true },
+        generationCancellationRequested: { $ne: true }, generationStartedAt: { $gte: staleBefore },
+      } : {
         _id: id,
         user: req.userId,
         $or: [
@@ -900,9 +933,10 @@ const generateProjectForUser = async (req, res) => {
           { generationStatus: "generating", generationStartedAt: null, updatedAt: { $lt: staleBefore } },
         ],
       },
-      { $set: { generationStatus: "generating", generationError: "", generationStartedAt: new Date(), generationRunId: generationId, generationClientRequestId: clientRequestId, generationCancellationRequested: false } },
+      { ...(restore ? {} : { $unset: { generationCheckpoint: 1 } }), $set: { generationStatus: "generating", generationError: "", generationStartedAt: new Date(), generationRunId: generationId, generationClientRequestId: clientRequestId, generationCancellationRequested: false } },
       { new: true }
     );
+    claimedProject = await (restore ? claim.select("+generationCheckpoint") : claim);
     if (!claimedProject) {
       return res.status(409).json({ success: false, code: "GENERATION_IN_PROGRESS", requestId: generationId, message: "This project is already generating." });
     }
@@ -922,7 +956,11 @@ const generateProjectForUser = async (req, res) => {
       ...(claimedProject.layoutIslands && typeof claimedProject.layoutIslands === "object" ? { layoutIslands: claimedProject.layoutIslands } : {}),
     }));
     generationStage = "provider-generation";
-    const result = await generateProject(context, { generationId, deadlineAt: generationDeadlineAt, signal: clientAbortController.signal, diagnosticSink: diagnosticCollector });
+    const continuation = resumable ? {
+      previous: restore && claimedProject.generationCheckpoint ? JSON.parse(claimedProject.generationCheckpoint) : null,
+      pause(state, total) { throw new GenerationCheckpoint(state, total); },
+    } : null;
+    const result = await generateProject(context, { continuation, generationId, deadlineAt: generationDeadlineAt, signal: clientAbortController.signal, diagnosticSink: diagnosticCollector });
     if (clientAbortController.signal.aborted) {
       throw new ProjectGenerationError("Generation was cancelled because the client disconnected.", "GENERATION_CANCELLED", { generationId, stage: "provider-network" });
     }
@@ -988,7 +1026,7 @@ const generateProjectForUser = async (req, res) => {
       assertPersistenceDeadline(generationDeadlineAt, generationId, "project-persistence");
       return Project.findOneAndUpdate(
         { _id: id, user: req.userId, generationStatus: "generating", generationRunId: generationId, generationCancellationRequested: { $ne: true } },
-        { $set: { generatedFiles: result.generatedFiles, layoutIslands: result.layoutIslands || null, projectName: result.projectName, generationStatus: "completed", generationError: "", generationStartedAt: null, generationRunId: "", generationClientRequestId: "", generationCancellationRequested: false, ...(acceptedDesignArtifact ? { designArtifact: acceptedDesignArtifact } : {}) } },
+        { $unset: { generationCheckpoint: 1 }, $set: { generatedFiles: result.generatedFiles, layoutIslands: result.layoutIslands || null, projectName: result.projectName, generationStatus: "completed", generationError: "", generationStartedAt: null, generationRunId: "", generationClientRequestId: "", generationCancellationRequested: false, ...(acceptedDesignArtifact ? { designArtifact: acceptedDesignArtifact } : {}) } },
         { new: true },
       );
     });
@@ -1013,6 +1051,30 @@ const generateProjectForUser = async (req, res) => {
       generation: result.generationMetadata,
     });
   } catch (error) {
+    if (error instanceof GenerationCheckpoint && claimedProject && !clientAbortController.signal.aborted) {
+      try {
+        const saved = await Project.updateOne(
+          { _id: id, user: req.userId, generationStatus: "generating", generationRunId: generationId,
+            generationCancellationRequested: { $ne: true } },
+          { $set: { generationCheckpoint: JSON.stringify({ ...error.state, total: error.total }), generationStartedAt: new Date() } },
+        );
+        if (saved.matchedCount) {
+          generationRunStatus = "continued";
+          return res.status(202).json({ success: true, continueFrom: generationId,
+            clientRequestId, completedBatches: error.state.groups.length, totalBatches: error.total });
+        }
+        error = new ProjectGenerationError("Generation was stopped.", "GENERATION_CANCELLED");
+      } catch {
+        error = new Error("Could not save the generation checkpoint.");
+      }
+    }
+    const retryable = ["PROVIDER_QUOTA_EXHAUSTED", "STAGED_FILE_INVALID", "PROVIDER_TIMEOUT", "PROVIDER_UNAVAILABLE",
+      "INCOMPLETE_PROVIDER_RESPONSE", "MALFORMED_PROVIDER_RESPONSE", "GENERATION_BUDGET_EXHAUSTED"].includes(error?.code);
+    let keepPrefix = false;
+    if (retryable && claimedProject?.generationCheckpoint) {
+      const saved = JSON.parse(claimedProject.generationCheckpoint);
+      keepPrefix = saved.groups.length < saved.total || error.code === "PROVIDER_QUOTA_EXHAUSTED";
+    }
     const failure = getGenerationFailureResponse(error);
     const expected = error instanceof ProjectGenerationError
       || error?.name === "ProjectGenerationContextError";
@@ -1020,7 +1082,7 @@ const generateProjectForUser = async (req, res) => {
       try {
         await Project.updateOne(
           { _id: id, user: req.userId, generationStatus: "generating", generationRunId: generationId },
-          { $set: { generationStatus: "failed", generationError: failure.message, generationStartedAt: null, generationRunId: "", generationClientRequestId: "", generationCancellationRequested: false } }
+          { ...(keepPrefix ? {} : { $unset: { generationCheckpoint: 1 } }), $set: { generationStatus: "failed", generationError: failure.message, generationStartedAt: null, generationRunId: "", generationClientRequestId: "", generationCancellationRequested: false } }
         );
       } catch (persistError) {
         console.error("Unable to persist failed project generation status:", JSON.stringify(
@@ -1161,10 +1223,8 @@ const followUpProject = async (req, res) => {
     if (!user?.userType) return res.status(403).json({ success: false, message: "A valid user persona is required before editing a project." });
     const currentProject = await Project.findOne({ _id: id, user: req.userId });
     if (!currentProject) return res.status(404).json({ success: false, message: "Project not found." });
-    const staleBefore = new Date(Date.now() - GENERATION_LEASE_MS);
-    const staleGenerating = currentProject.generationStatus === "generating"
-      && ((currentProject.generationStartedAt && currentProject.generationStartedAt < staleBefore)
-        || (!currentProject.generationStartedAt && currentProject.updatedAt < staleBefore));
+    const staleBefore = generationStaleBefore(followUpConfiguredBudgetMs);
+    const staleGenerating = hasExpiredGeneration(currentProject, staleBefore);
     const staleMessageReference = staleGenerating
       ? getStaleFollowUpMessageReference(currentProject.conversation, currentProject.generationClientRequestId)
       : null;
@@ -1361,6 +1421,19 @@ const cancelProjectGeneration = async (req, res) => {
       { new: true },
     );
     if (cancelledProject) {
+      // Between hosted requests there is no worker to observe cancellation.
+      // Revoking the lease also prevents any in-flight batch from committing.
+      if (process.env.VERCEL) {
+        await Project.updateOne({
+          _id: id, user: req.userId, generationRunId: cancelledProject.generationRunId,
+          generationStatus: "generating", generationCancellationRequested: true,
+          generationCheckpoint: { $exists: true },
+        }, {
+          $unset: { generationCheckpoint: 1 },
+          $set: { generationStatus: "failed", generationError: "Generation cancelled.",
+            generationStartedAt: null, generationRunId: "", generationClientRequestId: "", generationCancellationRequested: false },
+        });
+      }
       activeGenerationControllers.get(generationControllerKey(id, clientRequestId))?.controller?.abort();
       return res.status(202).json({ success: true, clientRequestId, taskStatus: "cancelling" });
     }
@@ -1413,6 +1486,23 @@ const exportProject = async (req, res) => {
       }
       paths.add(checked.normalizedPath);
       entries.push({ name: checked.normalizedPath, content: Buffer.from(file.content, "utf8") });
+    }
+
+    // Match frontendBuildabilityService's automatic JSX runtime in standalone Vite exports.
+    const manifest = entries.find((entry) => entry.name === "frontend/package.json");
+    if (manifest && !entries.some((entry) => /^frontend\/vite\.config\.[cm]?[jt]s$/i.test(entry.name))) {
+      let pkg;
+      try {
+        pkg = JSON.parse(manifest.content.toString("utf8"));
+      } catch {
+        // Preserve legacy exports with a non-JSON manifest.
+      }
+      if (pkg?.dependencies?.react && (pkg.devDependencies?.vite || pkg.dependencies.vite)) {
+        entries.push({
+          name: "frontend/vite.config.mjs",
+          content: Buffer.from('export default { esbuild: { jsx: "automatic" } };\n'),
+        });
+      }
     }
 
     // Visual editor changes are stored separately from source edits. Carry the

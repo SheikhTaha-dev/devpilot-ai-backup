@@ -170,6 +170,14 @@ function isRuntimeCredentialReference(value) {
   return /^(?:process\.env\.[A-Z0-9_]+|req(?:uest)?\b|ctx\b|context\b|headers?\b|cookies?\b|authorization\b)/i.test(normalized);
 }
 
+function isMongoEnvironmentDescription(content, filePath, match) {
+  // The assignment scanner only captures the first word. Check the entire
+  // quoted metadata field before treating "Optional" or "Required" as prose.
+  if (!/^backend\/.*\.[cm]?[jt]s$/.test(filePath) || !/^MONGO(?:DB)?_URI$/.test(match[2])) return false;
+  const field = content.slice(match.index, match.index + 256);
+  return /^MONGO(?:DB)?_URI[ \t]*:[ \t]*(["'])(?:Optional|Required) MongoDB (?:connection )?(?:URI|URL|string)\b[A-Za-z ,.;()-]{0,180}\1[ \t\r\n]*[,}]/i.test(field);
+}
+
 function findSensitiveContent(content, filePath = "") {
   const privateKeyMatch = content.match(/-----BEGIN(?: [A-Z0-9-]+)* PRIVATE KEY-----/i);
   if (privateKeyMatch) return { detectionRule: "private-key", line: lineNumberAt(content, privateKeyMatch.index) };
@@ -183,6 +191,7 @@ function findSensitiveContent(content, filePath = "") {
     const isQuotedLiteral = Boolean(match[3]);
     const isRequestMemberRuntimeValue = /^(?:req|request)$/i.test(memberOwner) && !isQuotedLiteral;
     if (isGenericCredentialName && !isQuotedLiteral && (isRuntimeCredentialReference(match[4]) || isRequestMemberRuntimeValue)) continue;
+    if (isMongoEnvironmentDescription(content, filePath, match)) continue;
     if (!isSafeEnvironmentExampleValue(match[4])) {
       return { detectionRule: "credential-assignment", line: lineNumberAt(content, match.index) };
     }

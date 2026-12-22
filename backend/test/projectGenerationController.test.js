@@ -54,7 +54,13 @@ const mockProject = {
     project.save = async () => project;
     return project;
   },
-  async findOneAndUpdate(query, update) {
+  findOneAndUpdate(query, update) {
+    const result = this.applyUpdate(query, update);
+    result.select = () => result;
+    return result;
+  },
+  async applyUpdate(query, update) {
+    if (query.generationRunId && query.generationRunId !== projectStore.generationRunId) return null;
     if (query.generationClientRequestId) {
       if (query.user !== projectStore.user || query.generationClientRequestId !== projectStore.generationClientRequestId || projectStore.generationStatus !== "generating") return null;
       Object.assign(projectStore, update.$set);
@@ -82,8 +88,9 @@ const mockProject = {
     };
   },
   async updateOne(_query, update) {
-    projectStore.generationStatus = update.$set.generationStatus;
-    projectStore.generationError = update.$set.generationError;
+    Object.assign(projectStore, update.$set);
+    for (const key of Object.keys(update.$unset || {})) delete projectStore[key];
+    return { matchedCount: 1 };
   },
 };
 
@@ -134,7 +141,7 @@ Module._load = function loadWithGenerationMocks(request, parent, isMain) {
   if (parent?.filename === controllerPath && request === "../generation/context/projectGenerationContext") return { buildProjectGenerationContext: async (_project, options) => { generationContextOptions = options; return {}; } };
   if (parent?.filename === controllerPath && request === "../services/projectGenerationService") return {
     ProjectGenerationError: MockGenerationError,
-    getGenerationBudgetMs: () => generateMode === "expired-before-persist" ? -1 : (generateMode === "slow-save" ? 1000 : 270000),
+    getGenerationBudgetMs: () => generateMode === "long-local" ? 1700000 : generateMode === "expired-before-persist" ? -1 : (generateMode === "slow-save" ? 1000 : 270000),
     runGenerationPhase: async (_options, operation) => {
       if (generateMode === "expires-before-persistence-operation" && _options.phase === "project-persistence") {
         Date.now = () => _options.deadlineAt + 1;
@@ -145,6 +152,10 @@ Module._load = function loadWithGenerationMocks(request, parent, isMain) {
     async generateProject() {
       const options = arguments[1] || {};
       generationCalls += 1;
+      if (generateMode === "checkpoint") {
+        const { previous, pause } = options.continuation;
+        pause({ groups: previous ? [[]] : [], calls: previous ? 2 : 1 }, 3);
+      }
       const finish = (result) => {
         const candidateFiles = (Array.isArray(result.generatedFiles) ? result.generatedFiles : []).map((file, index) => {
           const path = /\.(?:js|mjs|cjs|jsx|ts|tsx|json|html|css|md|svg)$/i.test(file.path || "")
@@ -380,6 +391,33 @@ async function invokeCancel(clientRequestId, userId = "user-a") {
   return res;
 }
 
+test("hosted steps rotate the lease, reject replays and cancel between batches", async () => {
+  setup();
+  const vercel = process.env.VERCEL;
+  process.env.VERCEL = "1";
+  try {
+    generateMode = "checkpoint";
+    const body = { resumable: true, clientRequestId: "initial-demo-generation-123" };
+    const first = await invoke(body);
+    assert.equal(first.statusCode, 202);
+    assert.equal(first.body.completedBatches, 0);
+    assert.equal(first.body.generationCheckpoint, undefined);
+    const next = { ...body, continueFrom: first.body.continueFrom };
+    const second = await invoke(next);
+    assert.equal(second.statusCode, 202);
+    assert.equal(second.body.completedBatches, 1);
+    assert.notEqual(second.body.continueFrom, first.body.continueFrom);
+    assert.equal((await invoke(next)).statusCode, 409);
+    assert.equal((await invokeCancel(body.clientRequestId)).statusCode, 202);
+    assert.equal(projectStore.generationStatus, "failed");
+    assert.equal(projectStore.generationCheckpoint, undefined);
+    assert.equal(generationCalls, 2);
+  } finally {
+    if (vercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = vercel;
+  }
+});
+
 async function invokeHistory(userId = "user-a", projectId = projectStore._id) {
   const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
   await getProjectGenerationRuns({ params: { id: projectId }, query: { limit: "100" }, userId }, res);
@@ -391,6 +429,33 @@ async function invokeProject(userId = "user-a", projectId = projectStore._id) {
   await getProject({ params: { id: projectId }, userId }, res);
   return res;
 }
+
+test("project polling reports expired builds as retryable without changing saved output or ownership", async () => {
+  setup();
+  projectStore.generationStatus = "generating";
+  projectStore.generationStartedAt = new Date(Date.now() - 16 * 60 * 1000);
+  const result = await invokeProject();
+  assert.equal(result.body.project.generationStatus, "failed");
+  assert.match(result.body.project.generationError, /retry/);
+  assert.deepEqual(result.body.project.generatedFiles, projectStore.generatedFiles);
+  assert.equal(projectStore.generationStatus, "generating");
+  assert.equal((await invokeProject("user-b")).statusCode, 404);
+  projectStore.updatedAt = projectStore.generationStartedAt;
+  projectStore.generationStartedAt = null;
+  assert.equal((await invokeProject()).body.project.generationStatus, "failed");
+  delete projectStore.updatedAt;
+});
+
+test("polling keeps active and extended local builds running", async () => {
+  setup("long-local");
+  projectStore.generationStatus = "generating";
+  projectStore.generationStartedAt = new Date(Date.now() - 16 * 60 * 1000);
+  assert.equal((await invokeProject()).body.project.generationStatus, "generating");
+  setup();
+  projectStore.generationStatus = "generating";
+  projectStore.generationStartedAt = new Date();
+  assert.equal((await invokeProject()).body.project.generationStatus, "generating");
+});
 
 test("generation persists files before returning success", async () => {
   setup();

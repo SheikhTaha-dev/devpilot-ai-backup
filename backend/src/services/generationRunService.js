@@ -634,7 +634,7 @@ function buildRunDocument(snapshot, { generationId, projectId, userId, kind, mod
     generationScope: safeGenerationScope(safeSnapshot.metadata.generationScope),
     startedAt,
     endedAt: safeSnapshot.endedAt || null,
-    status: ["running", "completed", "failed", "cancelled", "superseded"].includes(safeSnapshot.status) ? safeSnapshot.status : "running",
+    status: ["running", "completed", "failed", "cancelled", "superseded", "continued"].includes(safeSnapshot.status) ? safeSnapshot.status : "running",
     finalOutcome: safeSnapshot.finalOutcome,
     summary: safeSnapshot.summary,
     diagnostics: { events: safeSnapshot.events },

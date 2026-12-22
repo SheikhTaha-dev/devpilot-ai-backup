@@ -1282,3 +1282,111 @@ test("responsive safeguards handle selected devices exactly and ignore missing s
   assert.deepEqual(validateFrontendQuality(files, { devices: [] }), []);
   assert.deepEqual(validateFrontendQuality(files), []);
 });
+
+test("named React wrappers expose direct page routes without counting a wildcard as a destination", () => {
+  const { collectFrontendRequestFacts, findRequestedPageCompletionIssues } = require("../src/generation/validators/frontendQualityValidator");
+  const entry = "frontend/src/main.jsx";
+  const files = frontendFiles({
+    main: 'import { StrictMode as Strict } from "react"; import { createRoot } from "react-dom/client"; import App from "./App.jsx"; createRoot(root).render(<Strict><App /></Strict>);',
+    appImports: 'import { Routes, Route } from "react-router-dom"; import Home from "./Home.jsx"; import Events from "./Events.jsx";',
+    app: 'export default function App(){return <Routes><Route path="/" element={<Home/>}/><Route path="/events" element={<Events/>}/><Route path="*" element={<p>Missing</p>}/></Routes>}',
+  });
+  files.push({ path: "frontend/src/Home.jsx", content: "export default function Home(){return <main>Home</main>}" });
+  files.push({ path: "frontend/src/Events.jsx", content: "export default function Events(){return <main>Events</main>}" });
+  const check = (pages) => findRequestedPageCompletionIssues(files, pages, entry, { requirePageEvidence: true });
+  assert.deepEqual(check(["Home", "Events"]), []);
+  assert.equal(check(["Home", "Events", "About"])[0].code, "REQUESTED_PAGE_EVIDENCE_INCONCLUSIVE");
+  assert.equal(collectFrontendRequestFacts(files, entry).complete, true);
+  for (const content of ['fetch("/api/events")', 'import client from "axios"', 'import "./missing.js"', 'const broken = ;']) {
+    const extra = { path: "frontend/src/client.js", content };
+    assert.equal(collectFrontendRequestFacts([...files, extra], entry).complete, false, content);
+  }
+  files[1].content = files[1].content.replace("<Events/>", "<Home/>");
+  assert.equal(check(["Home", "Events"])[0].code, "REQUESTED_PAGE_EVIDENCE_INCONCLUSIVE");
+});
+
+test("context forwarding and shared API calls require concrete render and transport evidence", () => {
+  const { collectFrontendRequestFacts, findRequestedPageCompletionIssues } = require("../src/generation/validators/frontendQualityValidator");
+  const entry = "frontend/src/main.jsx";
+  const files = frontendFiles({
+    main: 'import { createRoot } from "react-dom/client"; import App from "./App.jsx"; createRoot(root).render(<App />);',
+    appImports: 'import { Routes, Route } from "react-router-dom"; import Home from "./Home.jsx"; import Events from "./Events.jsx"; import Store from "./Store.jsx";',
+    app: 'export default function App(){return <Store><Routes><Route path="/" element={<Home/>}/><Route path="/events" element={<Events/>}/></Routes></Store>}',
+  });
+  const provider = 'import {createContext} from "react"; const C = createContext(null); export default function Store({children}) { return <C.Provider value={1}>{children}</C.Provider> }';
+  const client = 'export function load(q){return fetch(`/api/items?q=${q}`)} export function save(body){return fetch("/api/orders",{method:"POST",body})}';
+  files.push({ path: "frontend/src/Home.jsx", content: 'import {Link} from "react-router-dom"; import {load} from "./client.js"; export default function Home(){return <main>Home<Link to="/events">Events</Link></main>}' },
+    { path: "frontend/src/Events.jsx", content: "export default function Events(){return <main>Events</main>}" },
+    { path: "frontend/src/Store.jsx", content: provider },
+    { path: "frontend/src/client.js", content: client });
+  const pages = () => findRequestedPageCompletionIssues(files, ["Home", "Events"], entry, { requirePageEvidence: true });
+  const facts = () => collectFrontendRequestFacts(files, entry);
+  assert.deepEqual(pages(), []);
+  assert.equal(facts().complete, true);
+  assert.deepEqual(facts().requests.map(({ method, path }) => [method, path]), [["GET", "/api/items"], ["POST", "/api/orders"]]);
+  for (const extra of ["fetch(url)", "window.fetch('/api/x')", "fetch('/api/x',{method:verb})", "const alias = fetch", "client.post('/api/extra')", "function shadow(fetch){return fetch('/api/extra')}", "fetch(`/api/${id}`)", "import x from 'axios'"]) {
+    files.at(-1).content = client + "; " + extra;
+    assert.equal(facts().complete, false, extra);
+  }
+  files.at(-1).content = client;
+  for (const bad of [provider.replace("{children}</", "{false && children}</"), provider.replace("createContext(null)", "unknown()"), provider.replace("return <C.", "const C = fake; return <C.")]) {
+    files.at(-2).content = bad;
+    assert.equal(pages()[0].code, "REQUESTED_PAGE_EVIDENCE_INCONCLUSIVE");
+  }
+});
+
+test("fragment shells preserve distinct page imports through query-driven views and static containers", () => {
+  const { findRequestedPageCompletionIssues } = require("../src/generation/validators/frontendQualityValidator");
+  const files = frontendFiles({
+    main: 'import { createRoot } from "react-dom/client"; import App from "./App.jsx"; createRoot(root).render(<App />);',
+    appImports: 'import { Routes, Route } from "react-router-dom"; import Home from "./Home.jsx"; import About from "./About.jsx"; import Shell from "./Shell.jsx";',
+    app: 'export default function App(){return <Shell><main><Routes><Route path="/" element={<div className="page"><Home/></div>}/><Route path="/about" element={<About/>}/><Route path="*" element={<p>Missing</p>}/></Routes></main></Shell>}',
+  });
+  const home = 'import {useSearchParams} from "react-router-dom"; export default function Home(){ const [p]=useSearchParams(); if(p.get("view") || p.has("q")) return <aside>Shop</aside>; return <main>Home</main> }';
+  const shell = 'export default function Shell({children}){return <><header>Store</header>{children}</>}';
+  files.push({ path: "frontend/src/About.jsx", content: "export default function About(){return <main>About</main>}" },
+    { path: "frontend/src/Home.jsx", content: home }, { path: "frontend/src/Shell.jsx", content: shell });
+  const issues = () => findRequestedPageCompletionIssues(files, ["Home", "About"], "frontend/src/main.jsx", { requirePageEvidence: true });
+  assert.deepEqual(issues(), []);
+  files.at(-1).content = shell.replace("{children}</", "{false && children}</");
+  assert.equal(issues()[0].code, "REQUESTED_PAGE_EVIDENCE_INCONCLUSIVE");
+  files.at(-1).content = shell;
+  files.at(-2).content = home.replace('p.get("view")', "true");
+  assert.equal(issues()[0].code, "REQUESTED_PAGE_EVIDENCE_INCONCLUSIVE");
+});
+
+test("native shells and fully assigned query views prove pages without treating prose as require calls", () => {
+  const { collectFrontendRequestFacts, findRequestedPageCompletionIssues } = require("../src/generation/validators/frontendQualityValidator");
+  const files = frontendFiles({
+    main: 'import {createRoot} from "react-dom/client";import App from "./App.jsx";createRoot(root).render(<App/>);',
+    appImports: 'import {Routes, Route} from "react-router-dom";import Home from "./Home.jsx"; import Shell from "./Shell.jsx"; import About from "./About.jsx";',
+    app: 'export default function App(){return <Shell><Routes><Route path="/" element={<Home/>}/><Route path="/about" element={<About/>}/><Route path="*" element={<p>Missing</p>}/></Routes></Shell>}',
+  });
+  const home = 'import {load} from "./api.js"; function Shop(){return <p>Shop</p>} export default function Home(){let content; if(shop) content=<Shop/>; else content=<h1>Home</h1>; return <div>{content}</div>}';
+  const shell = 'import {Link} from "react-router-dom"; import {Heart} from "lucide-react"; export default function Shell({children}){return <div><Link to="/"><Heart/>Home</Link><main>{children}</main></div>}';
+  files.push({ path: "frontend/src/About.jsx", content: "export default function About(){return <main>About</main>}" },
+    { path: "frontend/src/Home.jsx", content: home }, { path: "frontend/src/Shell.jsx", content: shell },
+    { path: "frontend/src/api.js", content: 'export const message = "Orders require a connection";export function load(){return fetch("/api/items")}' });
+  const pages = () => findRequestedPageCompletionIssues(files, ["Home", "About"], "frontend/src/main.jsx", { requirePageEvidence: true });
+  const facts = () => collectFrontendRequestFacts(files, "frontend/src/main.jsx");
+  assert.deepEqual(pages(), []);
+  assert.equal(facts().complete, true);
+  assert.equal(facts().requests[0].path, "/api/items");
+  const api = files.at(-1);
+  const original = api.content;
+  api.content = 'function opts(o){return {signal:o.signal}} export function load(o){return fetch("/api/items",{method:"GET", ...opts(o)})}';
+  assert.equal(facts().complete, true);
+  for (const mutation of ['method:"DELETE"', '...o', 'signal:o.signal,method:o.method']) {
+    const safe = api.content;
+    api.content = safe.replace("signal:o.signal", mutation);
+    assert.equal(facts().complete, false);
+    api.content = safe;
+  }
+  api.content = original + ';require("unresolved")';
+  assert.equal(facts().complete, false);
+  files.at(-2).content = shell.replace("<main>", "<main hidden>");
+  assert.ok(pages().length);
+  files.at(-2).content = shell;
+  files.at(-3).content = home.replace("else content=<h1>Home</h1>;", "");
+  assert.ok(pages().length);
+});

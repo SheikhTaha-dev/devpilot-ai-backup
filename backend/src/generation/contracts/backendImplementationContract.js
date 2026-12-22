@@ -679,6 +679,36 @@ function isTopLevelExpressionCall(ancestors) {
   return parent?.type === "ExpressionStatement" && grandparent?.type === "Program";
 }
 
+// Header-only middleware can neither dispatch requests nor terminate them.
+function setsHeadersAndContinues(handler) {
+  if (!["ArrowFunctionExpression", "FunctionExpression"].includes(handler?.type)
+    || handler.params.length !== 3 || handler.params.some((p) => p.type !== "Identifier")
+    || handler.body.type !== "BlockStatement") return false;
+  const statements = handler.body.body;
+  const last = statements.at(-1)?.expression;
+  return statements.length > 1 && last?.type === "CallExpression"
+    && last.callee.name === handler.params[2].name && last.arguments.length === 0
+    && statements.slice(0, -1).every(({ expression: call }) => call?.type === "CallExpression"
+      && memberName(call.callee) === "setHeader" && call.callee.object.name === handler.params[1].name
+      && call.arguments.length === 2 && call.arguments.every((arg) => staticString(arg) !== null));
+}
+
+// Ignore only explicit HTML document fallbacks outside /api. They never
+// count as evidence for a requested JSON endpoint.
+function servesClientDocument(node) {
+  const [path, handler] = node.arguments;
+  if (node.arguments.length !== 2 || path?.type !== "RegExpLiteral" || path.flags
+    || !["FunctionExpression", "ArrowFunctionExpression"].includes(handler?.type)) return false;
+  const pattern = path.pattern.replaceAll("\\/", "/");
+  const pages = /^\^\/\(\?:([a-zA-Z0-9_|-]+)\)\??\/\?\$/.exec(pattern);
+  if (!pages || pages[1].split("|").some((page) => !page || page.toLowerCase() === "api")) return false;
+  const body = handler.body;
+  const call = body.type === "BlockStatement" && body.body.length === 1
+    ? body.body[0].expression || body.body[0].argument : body;
+  return call?.type === "CallExpression" && memberName(call.callee) === "sendFile"
+    && handler.params[1]?.type === "Identifier" && call.callee.object.name === handler.params[1].name;
+}
+
 function hasConditionalAncestor(ancestors) {
   return ancestors.some((node) => CONDITIONAL_NODE_TYPES.has(node.type));
 }
@@ -930,6 +960,7 @@ function collectModuleMetadata(filePath, ast, requireBindingSafe) {
     }
 
     const httpMethod = typeof method === "string" ? method.toUpperCase() : null;
+    if (method === "get" && servesClientDocument(node)) return;
     if (method === method?.toLowerCase() && HTTP_METHODS.has(httpMethod)) {
       if (!isTopLevelExpressionCall(ancestors)) {
         ambiguities.push({
@@ -937,6 +968,14 @@ function collectModuleMetadata(filePath, ast, requireBindingSafe) {
           reason: hasConditionalAncestor(ancestors) ? "conditional_route_declaration" : "unsupported_route_declaration_context",
           ownerBinding,
         });
+        return;
+      }
+      const paths = node.arguments[0];
+      if (paths?.type === "ArrayExpression" && paths.elements.length && node.arguments.length >= 2
+        && paths.elements.every((item) => isSupportedRoutePath(staticString(item)))) {
+        for (const item of paths.elements) {
+          routes.push({ ownerBinding, ownerKind, method: httpMethod, path: staticString(item), routeFile: filePath });
+        }
         return;
       }
       const routePath = staticString(node.arguments?.[0]);
@@ -958,6 +997,12 @@ function collectModuleMetadata(filePath, ast, requireBindingSafe) {
     }
 
     if (method !== "use") return;
+    const middleware = node.arguments[0];
+    if (node.arguments.length === 1 && middleware?.type === "CallExpression"
+      && middleware.callee.type === "MemberExpression" && !middleware.callee.computed
+      && expressFactories.has(middleware.callee.object.name) && memberName(middleware.callee) === "static") return;
+    if ((node.arguments.length === 1 || (node.arguments.length === 2 && isSupportedRoutePath(staticString(middleware))))
+      && setsHeadersAndContinues(node.arguments.at(-1))) return;
     if (!isTopLevelExpressionCall(ancestors)) {
       ambiguities.push({
         filePath,
@@ -1010,6 +1055,23 @@ function collectModuleMetadata(filePath, ast, requireBindingSafe) {
     mounts,
     ambiguities,
     listenBindings,
+    // Named Express error handlers and explicit 404 forwarding functions
+    // do not declare router mounts.
+    errorHandlers: new Set(topLevelNodes(ast).flatMap((statement) => {
+      const fn = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+      if (fn?.type !== "FunctionDeclaration" || !fn.id || !fn.params.every((p) => p.type === "Identifier")) return [];
+      const last = fn.body.body.at(-1);
+      const call = last?.expression;
+      const forward404 = fn.params.length === 3 && fn.body.body.length === 1
+        && call?.type === "CallExpression" && call.callee.name === fn.params[2].name
+        && call.arguments[0]?.type === "NewExpression" && call.arguments[0].arguments[0]?.value === 404;
+      const terminal = last?.type === "ReturnStatement" ? last.argument : last?.expression;
+      const response = terminal?.callee?.object;
+      const sendsError = fn.params.length === 4 && terminal?.type === "CallExpression"
+        && memberName(terminal.callee) === "json" && response?.type === "CallExpression"
+        && memberName(response.callee) === "status" && response.callee.object.name === fn.params[2].name;
+      return forward404 || sendsError ? [fn.id.name] : [];
+    })),
     requireBindingSafe,
   };
 }
@@ -1110,6 +1172,7 @@ function collectBackendRouteFacts({ files = [], backendEntrypoint = null } = {})
     if (metadata.appBindings.has(bindingName)) return { status: "resolved", kind: "app", filePath, bindingName };
     if (metadata.routerBindings.has(bindingName)) return { status: "resolved", kind: "router", filePath, bindingName };
 
+    if (metadata.errorHandlers.has(bindingName)) return { status: "resolved", kind: "error-handler", filePath, bindingName };
     const references = metadata.imports.get(bindingName) || [];
     if (references.length !== 1) {
       return {
@@ -1226,6 +1289,7 @@ function collectBackendRouteFacts({ files = [], backendEntrypoint = null } = {})
 
     for (const mount of metadata.mounts.filter((item) => item.ownerBinding === identity.bindingName)) {
       const target = resolveMountTarget(identity.filePath, mount.target);
+      if (target.status === "resolved" && target.kind === "error-handler") continue;
       if (target.status !== "resolved" || target.kind !== "router") {
         addAmbiguity({
           filePath: target.filePath || mount.filePath,
@@ -1358,12 +1422,104 @@ function isThrowingGuard(node) {
     && node.body[0].type === "ThrowStatement";
 }
 
+// Recognize an optional connection helper that returns an empty string when
+// the environment value is absent. Keep optional values out of required env facts.
+function guardedMongoUri(node) {
+  if (node?.type !== "ConditionalExpression" || node.test?.operator !== "==="
+    || node.test.left?.operator !== "typeof" || staticString(node.test.right) !== "string"
+    || staticString(node.alternate) !== "") return null;
+  const name = staticProcessEnvName(node.test.left.argument);
+  const value = node.consequent;
+  if (!/^MONGO(?:DB)?_URI$/.test(name) || value?.type !== "CallExpression"
+    || memberName(value.callee) !== "trim" || value.arguments.length
+    || staticProcessEnvName(value.callee.object) !== name) return null;
+  return name;
+}
+
+function connectsWithGuardedUri(ast, mongooseAliases) {
+  const functions = topLevelNodes(ast).map((node) => node.type === "ExportNamedDeclaration" ? node.declaration : node)
+    .filter((node) => node?.type === "FunctionDeclaration" && node.id);
+  const readers = new Set(functions.filter((fn) => fn.params.length === 0 && fn.body.body.length === 1
+    && fn.body.body[0].type === "ReturnStatement" && guardedMongoUri(fn.body.body[0].argument))
+    .map((fn) => fn.id.name));
+  if (!readers.size) return false;
+  return functions.some((fn) => {
+    const statements = fn.body.body;
+    return statements.some((statement, index) => {
+      if (statement.type !== "VariableDeclaration" || statement.kind !== "const") return false;
+      const uri = statement.declarations.find(({ id, init }) => id.type === "Identifier"
+        && init?.type === "CallExpression" && readers.has(init.callee.name));
+      if (!uri) return false;
+      const guard = statements[index + 1];
+      if (guard?.type !== "IfStatement" || guard.test.operator !== "!" || guard.test.argument?.name !== uri.id.name
+        || guard.consequent.type !== "ReturnStatement" || guard.consequent.argument?.type !== "NullLiteral") return false;
+      let connected = false;
+      for (const next of statements.slice(index + 2)) {
+        walkAst(next, (call) => {
+          if (call.type === "CallExpression" && mongooseAliases.has(call.callee.object?.name)
+            && memberName(call.callee) === "connect" && call.arguments[0]?.name === uri.id.name) connected = true;
+        });
+      }
+      return connected;
+    });
+  });
+}
+
+// Capability evidence only. A schema does not verify individual contract fields.
+function hasSchemaModel(ast, aliases) {
+  const statements = topLevelNodes(ast).map((item) => item.type === "ExportNamedDeclaration" ? item.declaration : item);
+  if (containsSchemaModel(statements, aliases)) return true;
+  // Recognize a schema factory only when invoked at module initialization.
+  return statements.some((fn) => {
+    if (fn?.type !== "FunctionDeclaration" || !fn.id || fn.params.length || fn.async || fn.generator) return false;
+    const body = fn.body.body;
+    if (body.at(-1)?.type !== "ReturnStatement" || !body.slice(0, -1).every((item) => item.type === "VariableDeclaration")) return false;
+    const invoked = statements.some((item) => item?.type === "VariableDeclaration" && item.kind === "const" && item.declarations.some(({ init }) =>
+      init?.type === "CallExpression" && init.callee.name === fn.id.name && !init.arguments.length));
+    return invoked && containsSchemaModel(body, aliases);
+  });
+}
+
+function containsSchemaModel(statements, aliases) {
+  const schemas = new Map();
+  for (const statement of statements) {
+    if (statement?.type === "ExportDefaultDeclaration" && isSchemaModelCall(statement.declaration, aliases, schemas)) return true;
+    if (statement?.type === "ReturnStatement" && isSchemaModelCall(statement.argument, aliases, schemas)) return true;
+    const declaration = statement;
+    if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
+    for (const { id, init } of declaration.declarations) {
+      if (id.type !== "Identifier") continue;
+      if (init?.type === "NewExpression" && memberName(init.callee) === "Schema"
+        && aliases.has(init.callee.object?.name) && init.arguments[0]?.type === "ObjectExpression"
+        && init.arguments[0].properties.some((field) => field.type === "ObjectProperty" && !field.computed)) {
+        schemas.set(id.name, init.callee.object.name);
+      }
+      if (isSchemaModelCall(init, aliases, schemas)) return true;
+    }
+  }
+  return false;
+}
+
+function isSchemaModelCall(init, aliases, schemas) {
+  const cached = init?.type === "LogicalExpression" && init.operator === "||";
+  const call = cached ? init.right : init;
+  if (call?.type !== "CallExpression" || memberName(call.callee) !== "model") return false;
+  const owner = call.callee.object?.name;
+  const name = staticString(call.arguments[0]);
+  if (!name || !aliases.has(owner) || schemas.get(call.arguments[1]?.name) !== owner) return false;
+  if (!cached || (memberName(init.left) === name && memberName(init.left.object) === "models"
+    && init.left.object.object?.name === owner)) return true;
+  return false;
+}
+
 function sourceFacts(files) {
+  let schemaModel = false;
   const routeFacts = [];
   const routeCandidates = [];
   const modelNames = new Set();
   const environmentNames = new Set();
   let hasDatabaseConnection = false;
+  let hasGuardedMongoConnection = false;
   let appMiddlewareUnverified = false;
   for (const file of Array.isArray(files) ? files : []) {
     if (!file || typeof file.path !== "string" || !file.path.startsWith("backend/") || typeof file.content !== "string") continue;
@@ -1372,13 +1528,15 @@ function sourceFacts(files) {
     const requireBindingSafe = !hasUnsafeBinding(ast, "require");
     const processBindingSafe = !hasUnsafeBinding(ast, "process");
     const mongooseAliases = collectMongooseAliases(ast, requireBindingSafe);
+    schemaModel ||= hasSchemaModel(ast, mongooseAliases);
     const expressAppBindings = collectExpressAppBindings(ast, requireBindingSafe);
+    let connects = false;
     walkAst(ast, (node) => {
       if (node.type !== "CallExpression") return;
       const callee = node.callee;
       const method = memberName(callee);
       const objectName = callee?.object?.type === "Identifier" ? callee.object.name : "";
-      if (mongooseAliases.has(objectName) && method === "connect") hasDatabaseConnection = true;
+      if (mongooseAliases.has(objectName) && method === "connect" && node.arguments.length) connects = true;
       if (expressAppBindings.has(objectName) && method === "use") appMiddlewareUnverified = true;
       if (method && HTTP_METHODS.has(method.toUpperCase()) && expressAppBindings.has(objectName)) {
         const path = staticString(node.arguments?.[0]);
@@ -1396,6 +1554,8 @@ function sourceFacts(files) {
         if (name) modelNames.add(name);
       }
     });
+    hasDatabaseConnection ||= connects;
+    hasGuardedMongoConnection ||= connects && processBindingSafe && connectsWithGuardedUri(ast, mongooseAliases);
     walkAst(ast, (node) => {
       if (processBindingSafe && node.type === "IfStatement"
         && node.test?.type === "UnaryExpression"
@@ -1407,7 +1567,7 @@ function sourceFacts(files) {
     });
   }
   if (!appMiddlewareUnverified) routeFacts.push(...routeCandidates);
-  return { routeFacts, modelNames, environmentNames, hasDatabaseConnection };
+  return { routeFacts, modelNames, schemaModel, environmentNames, hasDatabaseConnection, hasGuardedMongoConnection };
 }
 
 function normalizedCapabilityId(value) {
@@ -1440,7 +1600,7 @@ function capabilityEvidence(capability, contract, source) {
     ...serverEnvironment.map((entry) => entry?.name),
   ].filter((name) => typeof name === "string").join(" ").toLowerCase();
   const hasEndpoint = endpoints.length > 0 || meaningfulRoutes.length > 0;
-  const hasModel = models.length > 0 || source?.modelNames?.size > 0;
+  const hasModel = models.length > 0 || source?.modelNames?.size > 0 || source?.schemaModel === true;
   const hasServerEnvironment = Boolean(environmentNames);
 
   switch (id) {
@@ -1449,7 +1609,7 @@ function capabilityEvidence(capability, contract, source) {
         || /\b(?:auth|login|signin|signup|register|session|account|password)\b/.test(routePaths)
         || /\b(?:jwt|auth|session|oauth)\b/.test(environmentNames);
     case "data-persistence":
-      return hasModel || (source?.hasDatabaseConnection === true
+      return hasModel || source?.hasGuardedMongoConnection === true || (source?.hasDatabaseConnection === true
         && /\b(?:mongo|mongodb|database|db|postgres|mysql|redis)(?:\b|_)/.test(environmentNames));
     case "server-crud":
     case "content-management":

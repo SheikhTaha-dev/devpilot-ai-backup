@@ -8799,3 +8799,125 @@ test("staged JSON files are parsed before they are accepted", () => {
   assert.equal(result.valid, false);
   assert.ok(result.issues.includes("INVALID_JSON_FILE"));
 });
+
+test("backend packages can seed sample data without relaxing dependency or command checks", () => {
+  const config = manifest().packageConfiguration;
+  function check(command, side = "backend", dependencies = config[side + "Dependencies"]) {
+    const requested = [{ path: side + "/package.json", language: "json" }];
+    const content = JSON.stringify({ name: "store", version: "1.0.0", dependencies, scripts: { seed: command } });
+    return validateStagedFileResponse({ files: [{ ...requested[0], content }] }, requested, { maxFileBytes: 4096 }, config);
+  }
+
+  const seed = "node --env-file-if-exists=../.env src/seed.js";
+  assert.equal(check(seed).valid, true);
+  assert.equal(check("node src/seed.js").valid, true);
+  assert.equal(check(seed, "frontend").valid, false);
+  assert.equal(check(seed, "backend", { express: "^4.0.0" }).valid, false);
+  for (const command of ["node ../seed.js", "node src/seed.js && other", "node src/other.js", "node -e bad", "node src/seed.js --force"]) {
+    const result = check(command);
+    assert.equal(result.valid, false);
+    assert.ok(result.issues.includes("PACKAGE_CONFIGURATION_MISMATCH"));
+    assert.equal(result.packageDiagnostics[0].path, "backend/package.json");
+    assert.match(result.packageDiagnostics[0].reason, /UNSAFE_SCRIPT_NAME/);
+    assert.ok(!JSON.stringify(result.packageDiagnostics).includes(command));
+  }
+});
+
+test("split a context module and a full batch of React consumers without changing file order", () => {
+  const paths = ["context/StoreContext.jsx", "components/Shell.jsx", "components/ProductCard.jsx", "components/CommercePanel.jsx"];
+  const files = paths.map((path, index) => ({
+    path: "frontend/src/" + path,
+    dependencies: index ? ["frontend/src/context/StoreContext.jsx"] : [],
+    language: "jsx",
+  }));
+  const batches = planStagedFileBatches(files, 4);
+  assert.deepEqual(batches.map((batch) => batch.length), [2, 2]);
+  assert.deepEqual(batches.flat(), files);
+  assert.deepEqual(planStagedFileBatches(files, 2), batches);
+});
+
+test("hosted continuation revalidates the saved prefix and never regenerates successful batches", async () => {
+  await withProvider(async () => {
+    const brief = { ...context(), requirements: { pages: ["Home"], devices: ["Desktop", "Mobile"] } };
+    const stages = [];
+    global.fetch = async (_url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.messages[0].content.includes("Stage A manifest response only")) {
+        stages.push("manifest");
+        return successResponse(manifest());
+      }
+      const requested = requestedFilesFromBody(body);
+      stages.push(requested.map((file) => file.path).join(","));
+      return successResponse({ files: requested.map(({ path, language }) => ({ path, language, content: sourceByPath[path] })) });
+    };
+    const stop = new Error("next request");
+    let previous = null;
+    const run = (input = brief) => generateProject(input, {
+      generationId: "bounded-step-" + stages.length,
+      continuation: { previous, pause(state) { previous = JSON.parse(JSON.stringify(state)); throw stop; } },
+    });
+    for (let index = 0; index < 4; index++) {
+      await assert.rejects(run(), (error) => error === stop);
+      assert.equal(stages.length, index + 1);
+      assert.equal(previous.calls, index + 1);
+      assert.equal(previous.groups.length, index);
+    }
+    await assert.rejects(run({ ...brief, persona: "different" }), /brief changed/);
+    const file = previous.groups[0][0];
+    const saved = file.path;
+    file.path = "../outside";
+    await assert.rejects(run(), /revalidation/);
+    file.path = saved;
+    const original = file.content;
+    file.content = 'const API_KEY = "unsafe-test-value";';
+    await assert.rejects(run(), /revalidation/);
+    file.content = original;
+    const result = await run();
+    assert.equal(result.projectName, "Cafe");
+    assert.equal(stages.length, 4);
+    assert.equal(new Set(stages).size, 4);
+  });
+});
+
+test("hosted batch content failures retry once with a clean request and count both attempts", async () => {
+  await withProvider(async () => {
+    const brief = { ...context(), requirements: { pages: ["Home"], devices: ["Desktop", "Mobile"] } };
+    const stop = new Error("step");
+    let previous = null;
+    let attempts = 0;
+    global.fetch = async (_url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.messages[0].content.includes("Stage A manifest response only")) return successResponse(manifest());
+      attempts++;
+      assert.ok(!options.body.includes("forbidden-test-string"));
+      const requested = requestedFilesFromBody(body);
+      return successResponse({ files: requested.map(({ path, language }) => ({
+        path, language, content: sourceByPath[path] + '\nconst API_KEY = "forbidden-test-string";',
+      })) });
+    };
+    const run = () => generateProject(brief, {
+      continuation: { previous, pause(state) { previous = JSON.parse(JSON.stringify(state)); throw stop; } },
+    });
+    await assert.rejects(run(), (error) => error === stop);
+    await assert.rejects(run(), (error) => error === stop);
+    assert.equal(previous.retry, true);
+    assert.equal(previous.calls, 2);
+    assert.deepEqual(previous.groups, []);
+    assert.ok(!JSON.stringify(previous).includes("forbidden-test-string"));
+    await assert.rejects(run(), { code: "STAGED_FILE_INVALID" });
+    assert.equal(attempts, 2);
+  });
+});
+
+test("exhausted credit is actionable and never retried like a temporary 429", async () => {
+  await withProvider(async () => {
+    let calls = 0;
+    global.fetch = async () => {
+      calls++;
+      return { status: 429, ok: false, headers: new Headers(), json: async () => ({error:{code:"credit_balance_exhausted"}}),
+        text: async () => JSON.stringify({error:{code:"credit_balance_exhausted"}}) };
+    };
+    await assert.rejects(generateProject(context()), {code:"PROVIDER_QUOTA_EXHAUSTED"});
+    assert.equal(calls, 1);
+  });
+});

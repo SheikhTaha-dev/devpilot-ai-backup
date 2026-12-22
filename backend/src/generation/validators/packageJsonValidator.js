@@ -91,7 +91,10 @@ function validatePackageJson(content, filePath = "package.json") {
       errors.push(error("INVALID_SCRIPTS", `${filePath}.scripts`, "package.json scripts must be an object."));
     } else {
       Object.entries(parsed.scripts).forEach(([scriptName, command]) => {
-        if (LIFECYCLE_SCRIPTS.has(scriptName) || !ALLOWED_SCRIPTS.has(scriptName)) {
+        const backendSeed = filePath === "backend/package.json" && scriptName === "seed"
+          && typeof command === "string"
+          && /^node (?:--env-file-if-exists=\.\.\/\.env )?(?:\.\/)?src\/seed\.[cm]?js$/.test(command);
+        if (LIFECYCLE_SCRIPTS.has(scriptName) || (!ALLOWED_SCRIPTS.has(scriptName) && !backendSeed)) {
           errors.push(error("UNSAFE_SCRIPT_NAME", `${filePath}.scripts.${scriptName}`, "This npm script is not allowed."));
         }
 

@@ -27,7 +27,7 @@ const {
   parseInspirationReview,
 } = require("./inspirationFidelityReview");
 const { createHash, randomUUID } = require("node:crypto");
-const { repairMissingStylesheets } = require("../generation/repairs/missingStylesheets");
+const { repairMissingStylesheets, repairEmptyCssReferences } = require("../generation/repairs/missingStylesheets");
 const { validateLayoutIslands } = require("../generation/schemas/layoutIdentitySchema");
 const { validateLayoutIslandsAgainstFiles } = require("../generation/validators/layoutIdentityValidator");
 const { validateFollowUpCssScope } = require("../generation/validators/followUpCssScopeValidator");
@@ -372,6 +372,7 @@ class ProjectGenerationError extends Error {
 function safeProviderCategory(value) {
   if (typeof value !== "string") return null;
   const normalized = value.toLowerCase();
+  if (normalized === "credit_balance_exhausted") return "insufficient_quota";
   const categories = ["rate_limit", "insufficient_quota", "invalid_api_key", "authentication_error", "permission_error", "model_not_found", "context_length_exceeded", "invalid_request", "server_error", "service_unavailable"];
   return categories.find((category) => normalized.includes(category)) || null;
 }
@@ -1560,7 +1561,15 @@ function planStagedFileBatches(orderedFiles, batchSize = DEFAULT_STAGED_BATCH_SI
       return Array.from({ length: calculateStagedBatchCount(orderedFiles.length, batchSize) }, (_, index) =>
         orderedFiles.slice(index * batchSize, (index + 1) * batchSize));
     }
-    batches.push(batch);
+    // Several full React modules in one response can exceed the per-call
+    // deadline. Split after scheduling so dependency order stays unchanged.
+    if (batch.some((file) => /\/(?:context|store|state)\//i.test(file.path))
+      && batch.filter((file) => /\.[jt]sx$/i.test(file.path)).length >= 4) {
+      const middle = Math.ceil(batch.length / 2);
+      batches.push(batch.slice(0, middle), batch.slice(middle));
+    } else {
+      batches.push(batch);
+    }
   }
   return batches;
 }
@@ -2486,6 +2495,11 @@ async function fetchProviderResponse(providerPayload, apiKey, { generationId, ph
         await delay(retryDelay);
         continue;
       }
+      if (providerError.providerErrorCategory === "insufficient_quota") {
+        throw new ProjectGenerationError("AI provider quota exhausted.", "PROVIDER_QUOTA_EXHAUSTED", {
+          stage: "provider-http", upstreamStatus: response.status, generationId, phase, ...providerError,
+        });
+      }
       console.error("Generation provider failure:", JSON.stringify({ generationId, stage: "provider-http", phase, errorCode: "PROVIDER_ERROR", upstreamStatus: response.status, ...providerError }));
       throw new ProjectGenerationError("The AI provider could not complete this generation. Please try again.", "PROVIDER_ERROR", {
         stage: "provider-http", upstreamStatus: response.status, generationId, phase, ...providerError,
@@ -2529,6 +2543,16 @@ Use assetManifest as the authoritative per-file configuration. Keep each item's 
 const ASSET_REFERENCE_INSTRUCTIONS = `ASSET URL CONTRACT: For a selected renderable asset, assetManifest.trustedReference is the authoritative HTTPS delivery URL (Cloudinary for user uploads or an approved external provider URL for sourced content). Put that exact URL into a rendered media reference, such as <img src="exact trustedReference URL" alt="..." /> or a CSS background-image url(...). The image_url input, when present, lets you inspect the image; it does not render the image in the generated website. Do not use only the original filename, an asset ID, or the image input as a substitute for the trustedReference URL. For sourced content, preserve the supplied photographer and provider attribution metadata as a visible or linked credit where appropriate. A design-reference remains guidance and is not required to appear as page content.`;
 
 const STAGE_A_VISUAL_PLANNING_CONTRACT = `CATEGORY-AWARE PLANNING: Infer the requested website category and audience before listing files. Plan a compact page-by-page composition with a distinct hero treatment, ordered sections, content density, shared design tokens, responsive behavior, and purposeful interaction guidance. Establish one main-landmark owner for the composed route tree and keep routed pages and reusable children free of nested main landmarks when the shell owns main. For portfolios, agencies, restaurants, travel, e-commerce, and other media-led categories, plan meaningful image/media slots and attach only trusted renderable assetIds to the files that will actually render them. A visual reference is design guidance, not content. If no trusted content asset fits, plan a confident typography-led or illustration-free treatment rather than inventing URLs. Avoid duplicate desktop/mobile navigation trees, default list markers, empty placeholder sections, oversized text-only heroes, and repeated generic card grids. When an external sourced asset is assigned, preserve its photographer and source metadata so Stage B can render a nearby attribution link. Keep this mandatory design plan compact so required manifest files, dependency correctness, and asset assignments remain bounded.`;
+function backendImplementationGuidance(context) {
+  const capabilities = context?.generationPlan?.backendCapabilities || [];
+  if (!capabilities.some((item) => item.status === "known")) return "";
+  const starter = capabilities.some((item) => item.sourceFeature === "Default MERN starter");
+  return (starter
+    ? " The provided default MERN starter has a platform-defined public GET /api/ready endpoint. Implement it in the Express entry module, returning actual Mongoose connection readiness and 503 when disconnected. No business API or authentication is implied."
+    : " Use HTTP methods, paths, and entities explicitly requested in the project brief as implementation conventions. Record these consistently in sharedContracts and implement the same contract in each applicable file. Do not leave agreed routes as unconfigured adapter stubs.")
+    + " Use a single top-level const app = express() in the backend entry file with explicit app.get/post calls and app.listen. Use express.json() and express.static() as needed. Put validation and error handling in route handlers with a shared error helper. Only read the database setting in server.js using const uri = process.env.MONGODB_URI; guard uri before mongoose.connect(uri). In app.js use the existing Mongoose connection and never declare database configuration, example credentials or environment metadata. For .env.example use only MONGODB_URI=your_mongodb_connection_string_here and PORT=5000 and declare models using const schema = new mongoose.Schema({...}) and mongoose.model with a literal model name. Use flat React Router routes with static page paths. Keep Routes directly inside BrowserRouter or a context provider. Each named page must be a distinct direct import rendered as an element on its own literal path. Use a single unconditional JSX return per page with visible native HTML content. Put alternate views inside the page, not around the routes. For the backend use explicit top-level app.get or app.post route registrations and literal paths. Only use express.json() and express.static() as middleware plus a final named error handler. Prefer a Vite proxy for development over conditional SPA catchalls. For catalogs, keep product IDs, categories, currency units, prices and fields identical between preview data and server seeds. Derive category options from loaded products. Treat product IDs as opaque bounded strings when restoring carts and wishlists. Keep service calls in a shared .js module with direct fetch using literal same-origin paths, explicit HTTP methods and query parameters after ?. Use literal options without spreads, e.g. fetch('/api/items', {method:'GET', signal}). Do not generate runtime implementationContract objects, credential fields or configuration metadata in code. Never assign to MONGODB_URI or include a URI example in JS, even in comments. Use local data in the sandbox preview when no API is available. Never simulate successful database writes.";
+}
+
 const STAGE_A_FUNCTIONAL_PLAN_CONTRACT = `AUTHORITATIVE FUNCTIONAL BLUEPRINT: The supplied generationPlan version 2 is the authoritative semantic functional blueprint. Preserve its exact page and feature responsibilities while decomposing implementation files. Assign pageOwnership from the plan's semantic pages using exact page names; pageOwnership remains the sole physical file-to-page authority. Preserve each feature's implementation intent: client-side features must be implemented in their owning frontend pages without invented backend work, while backend-powered, persistent, or authenticated features require the corresponding backend capabilities and evidence. Keep visualSpecification as the sole visual authority, sharedContracts only for resolved implementation conventions, and file dependencies in the existing dependency structure. Preserve feature IDs in relevant implementation conventions where practical, but do not duplicate generationPlan into new manifest fields. Treat unresolved ownership, feature intent, and backend capabilities as unresolved: do not turn them into established facts or invent endpoints, models, persistence, authentication, or API contracts.`;
 const WHOLE_PROJECT_FUNCTIONAL_PLAN_CONTRACT = `AUTHORITATIVE WHOLE-PROJECT FUNCTIONAL BLUEPRINT: When generationPlan version 2 is supplied, treat it as the canonical semantic source of truth for the complete implementation. Preserve its purpose, audience, pages, responsibilities, navigation, features, feature implementation intent, backend requirements, unresolved decisions, acceptance criteria, and responsive targets. Treat legacy requirements and other context as supplementary compatible context, not competing requirements. Client-side feature intent must remain frontend-only; backend-powered, persistent, or authenticated intent requires matching implementation evidence. Keep unresolved decisions unresolved and do not invent endpoints, data models, persistence, authentication, or other backend capabilities. Continue following the user's original prompt and all existing output, dependency, security, and generation-quality instructions.`;
 const WHOLE_PROJECT_VISUAL_COMPOSITION_CONTRACT = `WHOLE-PROJECT VISUAL AND PAGE COMPOSITION: Before generating files, reason through each canonical Plan v2 page's purpose, responsibilities, section order, hierarchy, spacing, and content density so every page is a coherent composition rather than a repeated generic hero-and-card template. Establish one shared shell for navigation, header, footer, layout conventions, and design tokens while keeping page-specific content and interactions in the responsible page components; reuse components where they improve consistency without over-fragmenting the implementation. Own exactly one main landmark in the composed route tree: when the shell wraps routes in main, page renderers and reusable children must use nested section or div elements rather than main, and header/footer/card components must not introduce another main. Apply the supplied design direction, colors, typography, surfaces, borders, spacing, responsive targets, and visual references consistently while preserving meaningful page differentiation. Place only supplied trusted assets in contextually appropriate assigned sections, use real asset references without fabricated URLs or empty placeholders, and adapt hierarchy and usability across smaller screens without overflow. Ensure visual sections support the Plan v2 triggers, outcomes, and UI states; preserve unresolved decisions and do not invent APIs, models, authentication, persistence, or other backend capabilities. Use this guidance for internal planning only; do not emit a separate planning artifact.`;
@@ -2608,7 +2632,7 @@ function createProviderMessages(context, { includeWholeProjectPlanAuthority = fa
     : "";
   const projectProfileContract = buildProjectProfileContract(context);
   const backendContractInstruction = getGenerationProjectContract(context).requiresBackend
-    ? "The validated generation plan requires backend capability. Implement the supplied MERN profile as a simple Node.js + Express + MongoDB scaffold with the declared backend package, entrypoints, routes, controllers/models only where required by the plan, and safe root .env.example placeholders. Use validator-compatible examples such as MONGODB_URI=your_mongodb_connection_string_here, JWT_SECRET=your_jwt_secret_here, and API_KEY=your_api_key_here. Read runtime credentials only through process.env; never hardcode JWT secrets, MongoDB credentials, passwords, API keys, tokens, or private keys in application source. Never invent credentials or claim an unconfigured database is connected."
+    ? "The validated generation plan requires backend capability. Implement the supplied MERN profile as a simple Node.js + Express + MongoDB scaffold with the declared backend package, entrypoints, routes, controllers/models only where required by the plan, and safe root .env.example placeholders. Use validator-compatible examples such as MONGODB_URI=your_mongodb_connection_string_here, JWT_SECRET=your_jwt_secret_here, and API_KEY=your_api_key_here. Read runtime credentials only through process.env; never hardcode JWT secrets, MongoDB credentials, passwords, API keys, tokens, or private keys in application source. Never invent credentials or claim an unconfigured database is connected." + backendImplementationGuidance(context)
     : "The validated generation plan requires no backend capability. Generate a frontend-only project and omit backend stack items, package configuration, files, entrypoints, APIs, persistence, and backend environment variables.";
   const implementationContractInstruction = getGenerationProjectContract(context).requiresBackend && !context.followUpInstruction
     ? "For this initial backend-required project, include an implementationContract object. Declare every required capability from the validated generation plan and only concrete endpoints, models, and server environment requirements that the generated backend actually implements. Do not use a capability label, empty handler, or placeholder response as implementation evidence."
@@ -4976,7 +5000,7 @@ function makeStagedManifestPayload(providerPayload, model, limits, context = {},
   const pageOwnershipPreflight = `PAGE OWNERSHIP PREFLIGHT CHECKLIST: The exact requested pages are ${JSON.stringify(requestedPageNames)}. Before returning the manifest, satisfy this project-specific checklist with one separate pageOwnership entry for each item: ${JSON.stringify(pageOwnershipCoverageChecklist)}. Each entry must use role \"page\" and a path replaced with one exact declared frontend renderer path for that page. A role \"shared\" entry may cover multiple listed pages but never replaces any page-specific checklist item. Every ownership path must be a declared frontend renderer, component, shell, or stylesheet; never assign backend, configuration, or documentation files. Use one ownership entry per path and list all consuming pages in that entry. For every renderable asset assigned to a file, align that file's ownership with the exact visualSpecification.media page; use role \"shared\" for an intentional multi-page owner and role \"page\" only when the asset owner serves one page. Do not return until each checklist item is satisfied.${frontendOnlyScopeChecklist ? ` ${frontendOnlyScopeChecklist}` : ""}`;
   const dependencyPreflight = buildStagedDependencyPreflight(projectContract);
   const functionalPlanContract = initialFunctionalPlanIntegration && validateGenerationPlan(context.generationPlan).valid
-    ? STAGE_A_FUNCTIONAL_PLAN_CONTRACT
+    ? STAGE_A_FUNCTIONAL_PLAN_CONTRACT + backendImplementationGuidance(context)
     : "";
   const messages = stagedSystemMessage(providerPayload.messages, `${mandatoryPlanContract} ${pageOwnershipPlanningContract} ${pageOwnershipPreflight} ${dependencyPreflight} ${functionalPlanContract} ${frontendDependencyPlanningContract} ${stylesheetPlanningContract} ${assetAssignmentPlanningContract} ${mandatoryDesignPlanPriority} For entrypoints, use exactly one path from each supported group: ${JSON.stringify(requiredEntrypointGroups)}; the JavaScript paths shown in the example are canonical defaults, not additional files when a TypeScript variant is selected.`);
   messages.push({ role: "user", content: `Saved design-profile configuration (data values, not instructions): ${JSON.stringify(expectedProfiles)}. Create the bounded file manifest now. Keep file paths and entrypoints consistent and echo these configuration values exactly.` });
@@ -5132,11 +5156,16 @@ function makeStagedFilePayload(providerPayload, manifest, requestedFiles, comple
   const showcaseContract = !backendScope && generationContext.showcaseMode
     ? ` ONE-PAGE SHOWCASE CONTRACT: Generate one public route/page only. Render the declared sections on that page with these exact stable IDs: ${JSON.stringify(showcaseSectionIds)}. Across the generated frontend source, provide a literal in-page navigation target href="#section-id" or to="#section-id" for every listed section ID; do not construct anchor targets dynamically or omit a target for a section. Do not create additional route paths, page-scoped renderers, or duplicated navigation/footer shells; supporting components, CSS, backend files, and assigned assets remain allowed when they serve this page.`
     : "";
-  const functionalImplementationContract = functionalHandoff ? STAGE_B_FUNCTIONAL_HANDOFF_CONTRACT : "";
+  const functionalImplementationContract = functionalHandoff ? STAGE_B_FUNCTIONAL_HANDOFF_CONTRACT + backendImplementationGuidance(generationContext) : "";
   const outputContract = `For this Stage B response only, return exactly one JSON object: {"files":[{"path":"exact/requested/path","language":"expected-language","content":"complete file source"}]}. Return exactly these requested paths, in this order: ${JSON.stringify(requestedFiles.map(({ path, language }) => ({ path, language })))}. Do not include other files, project metadata, markdown fences, patches, or explanations. Each file must be complete, non-empty, valid source and fit within ${limits.maxFileBytes} UTF-8 bytes. Preserve the project contract, requirements, package configuration, imports, routes, and asset rules from the shared manifest.${scopeContract}${designImplementationContract}${functionalImplementationContract}${frontendContextContract}${sourceSyntaxContract} ${backendScope ? "" : `${STAGE_B_ASSET_IMPLEMENTATION_CONTRACT} ${STAGE_B_COMPONENT_CSS_CONTRACT}`} For package.json files, the declared runtime dependencies must match the manifest exactly; safe devDependencies or peerDependencies needed by the project are allowed and remain subject to the canonical package safety validator.${declaredIdentityContract} ${backendScope ? "" : "For every requested asset listed in requestedAssets, render it using its exact trustedReference URL in the assigned file; reference IDs and image inputs alone do not render the asset."} ${showcaseContract} ${recovery ? "Targeted recovery: write only this one smaller, concise file, preserve its required behavior and exports, and stay comfortably below the output limit." : ""}`;
   const messages = stagedSystemMessage(
     backendScope ? buildBackendStageMessages(stageBProviderPayload.messages, generationContext) : stageBProviderPayload.messages,
-    outputContract,
+    outputContract + (backendScope || requestedFiles.every((file) => file.path.startsWith("backend/"))
+      ? " Use top-level Express app and router declarations, literal route paths and explicit mongoose.Schema registrations for authorized endpoints and models."
+      : " Use flat React Router routes with literal paths and directly imported page elements. Keep context providers outside Routes and forward children directly. For agreed APIs, use direct fetch calls in shared JS modules with literal paths and HTTP methods. Put dynamic search parameters after the query separator.")
+    + (requestedFiles.some((file) => file.path.endsWith(".css"))
+      ? " Keep stylesheet batches concise. Aim for 3500 CSS tokens using grouped selectors, shared layout utilities and variables. Avoid repeated declarations and long comments. Preserve responsive behavior and all required styles. Keep any requested README short."
+      : ""),
   );
   const user = messages.find((message) => message.role === "user");
   if (!user || !Array.isArray(user.content)) throw new Error("Generation prompt is missing multimodal content parts.");
@@ -5166,6 +5195,12 @@ function makeStagedFilePayload(providerPayload, manifest, requestedFiles, comple
     // packageConfiguration already carries the accepted dependency contract
     // for every batch. Do not repeat completed package.json source unless the
     // manifest explicitly declares it as a local prerequisite.
+  }
+  // Separate catalog batches often have no import edge across the client/server
+  // boundary. Include the previously generated public data module explicitly.
+  if (!backendScope && functionalHandoff && completedByPath.has("frontend/src/data/catalog.js")
+    && requestedFiles.some((file) => file.path === "backend/src/data/catalog.js")) {
+    relevantPaths.add("frontend/src/data/catalog.js");
   }
   const relevantFiles = [...relevantPaths]
     .map((path) => completedByPath.get(path) || existingByPath.get(path))
@@ -5331,6 +5366,7 @@ function validateStagedFileResponse(response, requestedFiles, limits, packageCon
     ? normalizeBackendImplementationContract(response.implementationContract)
     : { present: false, contract: null, diagnostics: [] };
   if (allowImplementationContract && contractResult.diagnostics.length) issues.push("INVALID_IMPLEMENTATION_CONTRACT");
+  const packageDiagnostics = [];
   const readmeRequested = requestedFiles.some((file) => file.path === "README.md");
   const readmeReturned = response.files.some((file) => file?.path === "README.md");
   const missingReadme = allowMissingReadme && readmeRequested && !readmeReturned;
@@ -5367,6 +5403,8 @@ function validateStagedFileResponse(response, requestedFiles, limits, packageCon
             === JSON.stringify(Object.keys(expectedDependencies).sort().map((key) => [key, expectedDependencies[key]]));
         const packageErrors = validatePackageJson(file.content, file.path);
         if (!sameDependencies || packageErrors.length) {
+          packageDiagnostics.push({ code: "PACKAGE_CONFIGURATION_MISMATCH", path: file.path,
+            reason: packageErrors.length ? packageErrors.map((error) => error.code).slice(0, 5).join(", ") : "Dependencies differ from the approved manifest." });
           issues.push("PACKAGE_CONFIGURATION_MISMATCH");
           continue;
         }
@@ -5379,6 +5417,7 @@ function validateStagedFileResponse(response, requestedFiles, limits, packageCon
     issues: [...new Set(issues)],
     files,
     missingReadme,
+    packageDiagnostics,
     implementationContract: contractResult.contract,
     implementationContractPresent: allowImplementationContract && contractResult.present,
     implementationContractDiagnostics: contractResult.diagnostics,
@@ -6202,7 +6241,23 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
   const payloadContext = stageScope === "backend"
     ? { ...context, stageScope, backendFrontendExpectations }
     : context;
-  const manifestPlan = await planValidatedStagedManifest({
+  const continuation = functionalPlanEnabled && !sharedRequestBudget ? callBudget?.continuation : null;
+  const prior = continuation?.previous;
+  if (prior) {
+    downstreamReserve?.defer?.("postRepairReview");
+    downstreamReserve?.defer?.("advisoryReview");
+  }
+  const manifestPlan = prior ? {
+    manifest: prior.manifest,
+    manifestCheck: validateGenerationManifest(prior.manifest, context, limits, {
+      requireDesignPlan: true, rejectUnexpectedBackendScope: true,
+    }),
+    designSystemArtifact: prior.manifest.visualSpecification || null,
+    manifestLayoutIslandsProvided: Object.hasOwn(prior.manifest, "layoutIslands"),
+    manifestPhase: "staged-manifest",
+    manifestCorrectionIssueCodes: [],
+    stagedBatchSize: getStagedBatchSize(context, limits),
+  } : await planValidatedStagedManifest({
     context,
     providerPayload,
     apiKey,
@@ -6228,6 +6283,9 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
     targetedFollowUp,
     stagedBatchSize,
   } = manifestPlan;
+  if (!manifestCheck.valid) {
+    throw stagedError("Saved manifest failed revalidation.", "STAGED_MANIFEST_INVALID", { generationId, phase: manifestPhase });
+  }
 
   // Initial legacy staged generation has one final scope boundary immediately
   // before Stage B selection. Keep follow-ups and integrated staged generation
@@ -6306,6 +6364,14 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
   });
   const providerFilesForGeneration = providerFileSelection.files;
   const batches = planStagedFileBatches(providerFilesForGeneration, stagedBatchSize);
+  const groups = prior?.groups || [];
+  const cursor = groups.length;
+  if (continuation) {
+    if (cursor > batches.length || callBudget.calls + batches.length - cursor > limits.maxCalls) {
+      throw stagedError("Staged generation exceeds the provider call limit.", "GENERATION_CALL_LIMIT_EXCEEDED", { generationId, phase: manifestPhase });
+    }
+    if (!prior) continuation.pause({ manifest, groups, calls: callBudget.calls, fingerprint: continuation.fingerprint }, batches.length);
+  }
   const assetBatchHandoffs = [];
   const publishAssetHandoff = () => {
     try {
@@ -6340,7 +6406,7 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
   const stagedRequestBudget = sharedRequestBudget || createStagedRequestBudget(
     deadlineAt,
     generationId,
-    batches.map((batch) => ({
+    (continuation ? batches.slice(cursor, cursor + 1) : batches).map((batch) => ({
       kind: "batch",
       phase: "staged-file-generation",
       fileCount: batch.length,
@@ -6467,7 +6533,7 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
     return budget;
   };
   if (signal?.aborted) throw makeGenerationCancelledError({ generationId, phase: "staged-file-generation" });
-  if (!sharedRequestBudget) enforceStagedWorkflowBudget();
+  if (!sharedRequestBudget && cursor < batches.length) enforceStagedWorkflowBudget();
   const generateBatch = async (requestedFiles, recovery = false, topLevel = false, batchIndex = null, recoveryDepth = 0) => {
     if (signal?.aborted) throw makeGenerationCancelledError({ generationId, phase: "staged-file-generation" });
     const phase = recovery ? "staged-file-recovery" : "staged-file-generation";
@@ -6482,6 +6548,14 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
         stagedDesignHandoffs.push(handoff);
       } : null,
     });
+    if (prior?.retry && batchIndex === cursor + 1) {
+      // Never send the rejected contents back to the model.
+      filePayload.messages.push({ role: "user", content:
+        "Regenerate this batch from the listed contracts. Return every requested file exactly once. Keep it concise. " +
+        "Use only const uri = process.env.MONGODB_URI; to read MongoDB configuration, with no fallback URI. " +
+        "Omit schema metadata for credentials, secret assignments, example keys and environment descriptions in source. " +
+        "Use MONGODB_URI=your_mongodb_connection_string_here only inside .env.example. Preserve the response JSON schema." });
+    }
     const payloadDiagnostics = stagedPayloadDiagnostics.get(filePayload) || {};
     const stageDiagnosticContext = {
       acceptedManifestFileCount: manifestCheck.orderedFiles.length,
@@ -6498,6 +6572,24 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
       outputTokenLimit: filePayload.max_completion_tokens,
       stage: stageScope === "backend" ? "backend-stage" : "frontend-stage",
     });
+    // Rebuild design and asset evidence from the validated prefix on every invocation.
+    if (prior && topLevel && batchIndex <= cursor) {
+      const saved = validateStagedFileResponse({ files: groups[batchIndex - 1] }, requestedFiles, limits,
+        manifest.packageConfiguration, { allowMissingReadme: true });
+      if (!saved.valid || (saved.files.length && !validateGeneratedFileUpdates(saved.files).valid)) throw stagedError("Saved batch failed revalidation.", "STAGED_FILE_INVALID", { generationId, phase });
+      for (const file of saved.files) {
+        totalBytes += Buffer.byteLength(file.content, "utf8");
+        if (totalBytes > limits.maxTotalBytes) throw stagedError("Saved project exceeds the file size budget.", "GENERATION_OUTPUT_LIMIT_EXCEEDED", { generationId, phase });
+        generated.push(file);
+      }
+      if (saved.missingReadme) readmeMissingFromBatch = true;
+      if (payloadDiagnostics.assignedAssetIds?.length) {
+        assetBatchHandoffs.push({ batchIndex, requestedFiles: requestedFiles.map((file) => file.path),
+          assignedAssetIds: payloadDiagnostics.assignedAssetIds, attachedAssetIds: payloadDiagnostics.attachedAssetIds || [] });
+        publishAssetHandoff();
+      }
+      return saved.files;
+    }
     const budget = logStagedFileBudget(requestedFiles, recovery, batchIndex, filePayload.max_completion_tokens, recoveryDepth, payloadDiagnostics, workloadProfile);
     if (!budget.permitted) {
       throw makeGenerationBudgetError({
@@ -6783,6 +6875,7 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
     if (!checked.valid) {
       const responseDiagnostics = describeStagedFileResponse(response, requestedFiles);
       const validationDiagnostics = [
+        ...(checked.packageDiagnostics || []),
         ...responseDiagnostics.missingFiles.map((path) => ({ code: "MISSING_FILE", path, reason: "Requested file was not returned in the batch." })),
         ...responseDiagnostics.unexpectedFiles.map((path) => ({ code: "UNEXPECTED_FILE", path, reason: "Returned file was not requested for this batch." })),
         ...responseDiagnostics.duplicatedFiles.map((path) => ({ code: "DUPLICATE_FILE", path, reason: "The same file path was returned more than once in the batch." })),
@@ -6811,6 +6904,21 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
       finishRequestDiagnostic("failure", validationError);
       throw validationError;
     }
+    // Check content before writing partial source to a hosted project. Never persist
+    // a rejected batch or include its contents in diagnostics or retry requests.
+    if (continuation && checked.files.length) {
+      const contentCheck = validateGeneratedFileUpdates(checked.files);
+      if (!contentCheck.valid) {
+        const rejected = stagedError("The file batch did not pass content validation. Retry generation.", "STAGED_FILE_INVALID", {
+          generationId, phase, stage: "staged-file-validation",
+          issueCodes: contentCheck.errors.map((issue) => issue.code),
+          affectedFiles: contentCheck.errors.map((issue) => issue.file).filter(Boolean),
+        });
+        stagedRequestBudget.fail(activeReservationId);
+        finishRequestDiagnostic("failure", rejected);
+        throw rejected;
+      }
+    }
     if (stageScope === "backend" && checked.implementationContractPresent && checked.implementationContract) {
       implementationContractDeclarations.push(checked.implementationContract);
     }
@@ -6837,7 +6945,24 @@ async function generateProjectStaged({ context, providerPayload, fileProviderPay
   };
 
   for (const [index, batch] of batches.entries()) {
-    await generateBatch(batch, false, true, index + 1);
+    let completed;
+    try {
+      completed = await generateBatch(batch, false, true, index + 1);
+    } catch (error) {
+      // Give a failed hosted batch one fresh request window. Preserve only the
+      // previously validated groups, charging every attempted provider call.
+      if (!continuation || index !== cursor || prior?.retry || signal?.aborted
+        || !["STAGED_FILE_INVALID", "STAGED_FILE_INCOMPLETE", "INCOMPLETE_PROVIDER_RESPONSE",
+          "MALFORMED_PROVIDER_RESPONSE", "PROVIDER_TIMEOUT"].includes(error?.code)
+        || callBudget.calls <= prior.calls || callBudget.calls + batches.length - cursor > limits.maxCalls) throw error;
+      continuation.pause({ manifest, groups, calls: callBudget.calls, retry: true,
+        fingerprint: continuation.fingerprint }, batches.length);
+      throw error;
+    }
+    if (continuation && index === cursor) {
+      continuation.pause({ manifest, groups: [...groups, completed], calls: callBudget.calls,
+        fingerprint: continuation.fingerprint }, batches.length);
+    }
   }
   assertGenerationBudget(deadlineAt, "staged-file-assembly", generationId, LOCAL_PHASE_MINIMUM_BUDGET_MS, callBudget?.diagnosticSink);
 
@@ -8972,7 +9097,7 @@ async function generateCandidate(plan, context, {
   return payload;
 }
 
-async function generateProject(context, { generationId = randomUUID(), deadlineAt, signal, isFollowUp = false, diagnosticSink = null } = {}) {
+async function generateProject(context, { continuation = null, generationId = randomUUID(), deadlineAt, signal, isFollowUp = false, diagnosticSink = null } = {}) {
   const generationDeadline = Number.isFinite(deadlineAt) ? deadlineAt : Date.now() + getGenerationBudgetMs();
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -8989,6 +9114,17 @@ async function generateProject(context, { generationId = randomUUID(), deadlineA
     includeWholeProjectPlanAuthority: !isFollowUp && !stagedIntegrationEnabled,
   });
   const { providerPayload, routing, downstreamReserve, callBudget } = plan;
+  if (continuation && !isFollowUp && !stagedIntegrationEnabled && routing.strategy === "staged") {
+    const fingerprint = createHash("sha256").update(JSON.stringify([model, context, plan.stagedLimits])).digest("hex");
+    const prior = continuation.previous;
+    if (prior && (prior.fingerprint !== fingerprint || !Array.isArray(prior.groups)
+      || !Number.isInteger(prior.calls) || prior.calls < 1 || prior.calls > plan.stagedLimits.maxCalls)) {
+      throw new ProjectGenerationError("The brief changed during generation. Start a new generation.", "STAGED_MANIFEST_INVALID");
+    }
+    // Retries, recovery and downstream work all share the original call cap.
+    for (let i = 0; i < (prior?.calls || 0); i++) callBudget.consume("checkpoint");
+    callBudget.continuation = { ...continuation, fingerprint };
+  }
   if (!isFollowUp) {
     const requirementsAdmission = assessRequirementsBudget(context, {
       deadlineAt: generationDeadline,
@@ -9107,14 +9243,15 @@ async function generateProject(context, { generationId = randomUUID(), deadlineA
   // Repair genuinely missing imported CSS before asking the model to repair
   // unrelated quality findings. This deterministic helper never overwrites an
   // existing file and never masks missing JavaScript modules or case errors.
-  const initialStylesheetRepair = repairMissingStylesheets(validation.value.files, payload.designProfiles);
-  if (initialStylesheetRepair.added.length) {
+  const initialFiles = isFollowUp ? validation.value.files : repairEmptyCssReferences(validation.value.files);
+  const initialStylesheetRepair = repairMissingStylesheets(initialFiles, payload.designProfiles);
+  if (initialStylesheetRepair.added.length || initialFiles !== validation.value.files) {
     payload = { ...payload, files: initialStylesheetRepair.files };
     validation = runSynchronousGenerationPhase({ generationId, phase: "candidate-validation", deadlineAt: generationDeadline, callBudget, resultOutcome: candidateValidationOutcome }, () => validateCandidate(payload, context, validationOptions()));
     throwCandidateValidationFailure(validation);
     layoutCheck = validation.layoutCheck;
     payload = { ...payload, files: validation.value.files };
-    console.info("Generated missing imported stylesheet before quality repair:", JSON.stringify({ generationId, phase: "initial-generation", addedFileCount: initialStylesheetRepair.added.length }));
+    console.info("Repaired generated CSS references before quality review:", JSON.stringify({ generationId, phase: "initial-generation", addedFileCount: initialStylesheetRepair.added.length }));
   }
 
   const initialCandidate = payload;
@@ -9235,7 +9372,7 @@ async function generateProject(context, { generationId = randomUUID(), deadlineA
       }
       if (usedStagedGeneration) downstreamReserve.release("qualityRepair");
     } catch (error) {
-      if (error?.code === "GENERATION_CANCELLED") throw error;
+      if (error?.code === "GENERATION_CANCELLED" || error?.code === "PROVIDER_QUOTA_EXHAUSTED") throw error;
       if (usedStagedGeneration && initialRequiredChecksPassed) downstreamReserve.release("qualityRepair");
       const repairFailure = describeRepairFailure(error, repairFailureDetails);
       if (!initialRequiredChecksPassed) {

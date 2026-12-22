@@ -1,3 +1,4 @@
+const postcss = require('postcss');
 const path = require("node:path");
 const { findReachableFrontendFiles } = require("../validators/frontendQualityValidator");
 
@@ -57,4 +58,34 @@ function repairMissingStylesheets(files, profiles = []) {
   return { files: [...files, ...added], added: added.map(({ path: filePath }) => filePath) };
 }
 
-module.exports = { repairMissingStylesheets };
+// Empty CSS references have no resource. Keep nonempty URLs, imports, and
+// compound values untouched so normal path and asset validation still applies.
+function repairEmptyCssReferences(files) {
+  let changed = false;
+  const result = files.map((file) => {
+    if (!/^frontend\/.*\.css$/i.test(file.path) || !/(?:url\(|@import)/i.test(file.content)) return file;
+    let root;
+    try {
+      root = postcss.parse(file.content, { from: undefined });
+    } catch {
+      return file;
+    }
+    let repaired = false;
+    root.walkAtRules(/^import$/i, (rule) => {
+      if (rule.nodes || !/^(?:""|''|url\(\s*(?:""|'')?\s*\))$/i.test(rule.params.trim())) return;
+      rule.remove();
+      repaired = true;
+    });
+    root.walkDecls(/^background(?:-image)?$/i, (decl) => {
+      if (!/^url\(\s*(?:""|'')?\s*\)$/i.test(decl.value.trim())) return;
+      decl.value = "none";
+      repaired = true;
+    });
+    if (!repaired) return file;
+    changed = true;
+    return { ...file, content: root.toString() };
+  });
+  return changed ? result : files;
+}
+
+module.exports = { repairMissingStylesheets, repairEmptyCssReferences };

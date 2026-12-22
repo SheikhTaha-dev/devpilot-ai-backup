@@ -6,6 +6,7 @@ const GENERATION_FAILURES = Object.freeze({
   GENERATION_BUDGET_EXHAUSTED: [504, "Project generation exceeded the server execution budget. Please retry with a smaller project or fewer references."],
   GENERATION_CALL_LIMIT_EXCEEDED: [504, "Project generation reached its bounded provider-call limit. Reduce project scope and retry."],
   GENERATION_CANCELLED: [499, "Generation was stopped. The previous project remains available."],
+  PROVIDER_QUOTA_EXHAUSTED: [503, "The AI provider has no remaining quota. Ask the project administrator to restore API credits before retrying."],
   PROVIDER_ERROR: [502, "The AI provider could not complete this generation. Please try again."],
   MALFORMED_PROVIDER_RESPONSE: [502, "The AI provider returned an invalid generation response. Please try again."],
   INCOMPLETE_PROVIDER_RESPONSE: [502, "The AI provider stopped before completing the generated project. Retry with a smaller or more focused project request."],

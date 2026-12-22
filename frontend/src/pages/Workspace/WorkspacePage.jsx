@@ -27,6 +27,7 @@ import {
   resolveWorkspaceProjectId,
   shouldCollapseWorkspaceMessage,
   shouldReconcileWorkspaceGeneration,
+  recoverInitialGeneration,
   shouldStartInitialGeneration,
   WORKSPACE_PROJECT_ID_KEY,
 } from './workspaceState'
@@ -66,6 +67,7 @@ export default function WorkspacePage({ isSidebarOpen = false, onSidebarToggle }
   const [followUp, setFollowUp] = useState('')
   const [sendingFollowUp, setSendingFollowUp] = useState(false)
   const [completedActivity, setCompletedActivity] = useState('')
+  const [batchProgress, setBatchProgress] = useState('')
   const [generationSubmitting, setGenerationSubmitting] = useState(false)
   const [stoppingGeneration, setStoppingGeneration] = useState(false)
   const [activeWorkspaceView, setActiveWorkspaceView] = useState('preview')
@@ -203,7 +205,7 @@ export default function WorkspacePage({ isSidebarOpen = false, onSidebarToggle }
   const workspaceGenerationStatus = project?.generationStatus || ''
 
   useEffect(() => {
-    if (workspaceGenerationStatus !== 'generating') return undefined
+    if (!shouldReconcileWorkspaceGeneration({ generationStatus: workspaceGenerationStatus }, generationSubmitting)) return undefined
     const projectId = workspaceProjectId
     if (!projectId) return undefined
 
@@ -229,7 +231,7 @@ export default function WorkspacePage({ isSidebarOpen = false, onSidebarToggle }
       }
       if (reconciliationSequenceRef.current === sequence) reconciliationSequenceRef.current += 1
     }
-  }, [workspaceGenerationStatus, workspaceProjectId, reconcileWorkspaceStatus])
+  }, [workspaceGenerationStatus, workspaceProjectId, reconcileWorkspaceStatus, generationSubmitting])
 
   useEffect(() => {
     const input = composerInputRef.current
@@ -245,16 +247,29 @@ export default function WorkspacePage({ isSidebarOpen = false, onSidebarToggle }
     const clientRequestId = createGenerationClientRequestId('initial')
     activeGenerationClientIdRef.current = clientRequestId
     activeFollowUpClientIdRef.current = ''
+    setBatchProgress('')
     setGenerationSubmitting(true)
     setGenerationError('')
     setProject((current) => current ? { ...current, generationStatus: 'generating', generationError: '' } : current)
 
     try {
-      const result = await generateProject(projectId, clientRequestId)
+      const result = await generateProject(projectId, clientRequestId, (done, total) => {
+        if (activeGenerationClientIdRef.current !== clientRequestId) return
+        setBatchProgress(done === total
+          ? 'All file batches saved. Checking the complete project.'
+          : `Saved ${done} of ${total} file batches. Keep this tab open to continue.`)
+      })
+      if (projectIdRef.current !== projectId) return
       const generatedProject = getProjectFromResponse(result)
       if (!generatedProject) throw new Error('Generation completed, but the saved project result was missing.')
       setProject(generatedProject)
     } catch (error) {
+      const saved = await recoverInitialGeneration(error, async () => getProjectFromResponse(await getProject(projectId)))
+      if (projectIdRef.current !== projectId) return
+      if (saved) {
+        setProject(saved)
+        return
+      }
       setGenerationError(error?.requestId ? `${error.message} (Reference: ${error.requestId})` : (error?.message || 'Generation failed.'))
       setProject((current) => current ? { ...current, generationStatus: 'failed' } : current)
     } finally {
@@ -430,7 +445,7 @@ export default function WorkspacePage({ isSidebarOpen = false, onSidebarToggle }
   const selectedFile = resolveWorkspaceSourceFile(sourceFiles, selectedFilePath)
   const displayMessages = useMemo(() => getWorkspaceConversationMessages(project, conversation), [project, conversation])
   const persistedGenerationActive = shouldReconcileWorkspaceGeneration(project)
-  const activityLabel = getWorkspaceActivityLabel({ generationSubmitting: generationSubmitting || (persistedGenerationActive && !sendingFollowUp), sendingFollowUp, stoppingGeneration })
+  const activityLabel = (generationSubmitting && !stoppingGeneration && batchProgress) || getWorkspaceActivityLabel({ generationSubmitting: generationSubmitting || (persistedGenerationActive && !sendingFollowUp), sendingFollowUp, stoppingGeneration })
   const composerState = getWorkspaceComposerState({ hasPreviewOutput, sendingFollowUp, generationSubmitting: generationSubmitting || persistedGenerationActive, stoppingGeneration, instruction: followUp })
 
   if (loadState === 'loading') return <WorkspaceShell><WorkspaceLoading /></WorkspaceShell>
@@ -641,7 +656,7 @@ function ActivityMessage({ label, completedLabel = '' }) {
       <div className={styles.activityMessage}>
         <div className={styles.activityHeader}><span>DevPilot is working</span><span className={styles.activityIndicator} aria-hidden="true" /></div>
         <p>{label}</p>
-        <span className={styles.activityNote}>Live task-level progress is not available for this operation.</span>
+        <span className={styles.activityNote}>You can review the files once validation finishes.</span>
       </div>
     </li>
   )

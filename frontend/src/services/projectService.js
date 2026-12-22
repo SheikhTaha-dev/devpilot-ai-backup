@@ -1,3 +1,4 @@
+import { runGenerationSteps } from './generationSteps.js'
 import { getToken } from './authService'
 
 const API_URL = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
@@ -207,20 +208,21 @@ export async function exportProject(projectId, projectName = 'DevPilot Project')
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
-export async function generateProject(projectId, clientRequestId = '') {
+export async function generateProject(projectId, clientRequestId = '', onProgress) {
   const id = typeof projectId === 'string' ? projectId.trim() : ''
 
   if (!id) throw new Error('Project ID is required to generate a project.')
 
-  const response = await fetch(`${API_URL}/projects/${encodeURIComponent(id)}/generate`, {
-    method: 'POST',
-    headers: getAuthHeaders(),
-    body: JSON.stringify(clientRequestId ? { clientRequestId } : {}),
-  })
-  const data = await parseJsonResponse(response)
-
-  if (!response.ok) throw createProjectError(data, 'Could not generate this project.')
-  return data
+  return runGenerationSteps(async (body) => {
+    const response = await fetch(`${API_URL}/projects/${encodeURIComponent(id)}/generate`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(body),
+    })
+    const data = await parseJsonResponse(response)
+    if (!response.ok) throw createProjectError(data, 'Could not generate this project.')
+    return { status: response.status, data }
+  }, clientRequestId, onProgress)
 }
 
 export async function cancelProjectGeneration(projectId, clientRequestId) {

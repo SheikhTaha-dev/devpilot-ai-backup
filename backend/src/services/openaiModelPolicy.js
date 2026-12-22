@@ -45,6 +45,9 @@ function getConfiguredMaxCompletionTokens(model) {
 }
 
 function getModelSamplingParameters(model, { review = false } = {}) {
+  if (isGpt61SolModel(model) && process.env.GENERATION_SOL_REASONING_EFFORT === "low") {
+    return { reasoning_effort: "low" };
+  }
   if (usesRestrictedReasoningSampling(model)) return { reasoning_effort: "medium" };
   return { temperature: review ? 0 : 0.2 };
 }

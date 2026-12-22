@@ -37,6 +37,12 @@ Copy the repository-root `.env.example` or `backend/.env.example` to the environ
 
 Brevo is used for account-verification and password-reset emails. SMTP variables such as `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_SECURE`, `EMAIL_USER`, and `EMAIL_PASSWORD` are not used by the current implementation. If `BREVO_API_KEY` or `EMAIL_FROM` is missing or invalid, email delivery fails before or during the Brevo request: signup keeps the created account unverified and reports that the email could not be sent, verification resend reports failure and restores the previous code state, and password-reset requests keep their generic public response while clearing the failed reset state.
 
+### Hosted generation
+
+Keep the workspace tab open until generation finishes. On Vercel, the workspace requests resumable initial generation. For staged projects using the default pipeline, a request saves the validated plan, each subsequent request saves one validated batch, and a final request assembles and checks the project. A 202 response carries a one-use cursor and batch counts. The browser sends the cursor with the same client request ID. Only the owner can continue. Completed files remain unchanged until all final checks pass.
+
+Each request must fit the function duration. The model call limit still applies across saved batches. A slow individual batch or final review can still time out. Retry after a transient batch failure or an expired lease to reuse the saved prefix. A changed brief invalidates that prefix. Cancellation discards it. Local generation, follow-ups, single-response projects and the optional separate integration pipeline keep their existing request behavior.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

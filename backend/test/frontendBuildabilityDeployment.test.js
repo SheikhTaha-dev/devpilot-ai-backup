@@ -6,9 +6,11 @@ const test = require("node:test");
 const repositoryRoot = path.resolve(__dirname, "../..");
 const vercelConfig = JSON.parse(fs.readFileSync(path.join(repositoryRoot, "vercel.json"), "utf8"));
 const functionConfig = vercelConfig.functions?.["api/index.js"] || {};
-const includedFiles = new Set(functionConfig.includeFiles || []);
+
 
 test("Vercel function explicitly includes the worker and its local runtime dependencies", () => {
+  assert.equal(typeof functionConfig.includeFiles, "string");
+  const includedFiles = new Set(fs.globSync(functionConfig.includeFiles, { cwd: repositoryRoot }).map((file) => file.split(path.sep).join("/")));
   for (const file of [
     "backend/src/services/frontendBuildabilityWorker.js",
     "backend/src/services/frontendBuildabilityService.js",

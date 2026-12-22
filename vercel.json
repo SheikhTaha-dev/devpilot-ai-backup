@@ -7,13 +7,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 300,
-      "includeFiles": [
-        "backend/src/services/frontendBuildabilityWorker.js",
-        "backend/src/services/frontendBuildabilityService.js",
-        "backend/src/generation/validators/pathValidator.js",
-        "backend/src/generation/validators/frontendDependencyValidator.js",
-        "backend/src/generation/validators/cssSyntaxValidator.js"
-      ]
+      "includeFiles": "backend/src/**/*.js"
     }
   },
   "rewrites": [

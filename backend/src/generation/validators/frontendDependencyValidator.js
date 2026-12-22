@@ -110,6 +110,9 @@ function validateFrontendDependencies(files) {
       if (isIgnoredSpecifier(specifier)) continue;
       const name = packageName(specifier);
       if (isNodeBuiltin(name) || DEFAULT_PREVIEW_PACKAGES.has(name)) continue;
+      if (file.path === "frontend/vite.config.js"
+        && (specifier === "vite" || specifier === "@vitejs/plugin-react")
+        && Object.hasOwn(packageJson.devDependencies || {}, specifier)) continue;
       const key = `${file.path}:${name}:${specifier}`;
       if (seen.has(key)) continue;
       seen.add(key);

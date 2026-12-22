@@ -110,3 +110,15 @@ test("unsupported packages remain blocking through validateCandidate", () => {
   const result = validateCandidate(candidate, { requirements: {} });
   assert.ok(result.blockingIssues.some((issue) => issue.code === "UNSUPPORTED_FRONTEND_DEPENDENCY"), JSON.stringify(result.blockingIssues));
 });
+
+test("Vite build imports require declared tooling and stay outside the runtime allowlist", () => {
+  const source = 'import { defineConfig } from "vite"; import react from "@vitejs/plugin-react";';
+  const candidate = files({ source, packageJson: JSON.stringify({
+    devDependencies: { vite: "^6.0.0", "@vitejs/plugin-react": "^4.0.0" },
+  }) });
+  assert.equal(validateFrontendDependencies(candidate).length, 2);
+  candidate[1].path = "frontend/vite.config.js";
+  assert.deepEqual(validateFrontendDependencies(candidate), []);
+  candidate[0].content = "{}";
+  assert.equal(validateFrontendDependencies(candidate).length, 2);
+});

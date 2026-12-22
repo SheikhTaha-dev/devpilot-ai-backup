@@ -183,6 +183,10 @@ async function buildFrontendGraph(files, options = {}) {
     setup(build) {
       build.onResolve({ filter: /.*/ }, (args) => {
         const specifier = args.path;
+        if (!specifier) {
+          const source = filesByPath.has(args.importer) ? args.importer : "generated frontend";
+          return pluginError("FRONTEND_BUILD_IMPORT_UNRESOLVED", "Empty " + args.kind + " in " + source + ".");
+        }
         const normalizedEntrypointSpecifier = specifier.replace(/\\/g, "/").replace(/^\.\/(frontend\/)/, "$1");
         if (normalizedEntrypointSpecifier === entrypoint) {
           return { path: entrypoint, namespace: "generated" };

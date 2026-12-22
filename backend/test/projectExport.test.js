@@ -107,6 +107,16 @@ async function main() {
       assert.equal(personaExport.code, 200, userType);
       assert.equal(personaExport.headers["Content-Type"], "application/zip", userType);
     }
+    const generatedFiles = [{ path: "frontend/package.json", content: JSON.stringify({
+      dependencies: { react: "^19.0.0" }, devDependencies: { vite: "^6.0.0" },
+    }) }];
+    Project.findOne = async () => ({ generationStatus: "completed", generatedFiles });
+    const automatic = readZip((await invoke("0123456789abcdef01234567", "owner-a")).bodyBuffer);
+    assert.match(automatic.get("frontend/vite.config.mjs"), /jsx: "automatic"/);
+    generatedFiles.push({ path: "frontend/vite.config.ts", content: "export default {};" });
+    const existing = readZip((await invoke("0123456789abcdef01234567", "owner-a")).bodyBuffer);
+    assert.equal(existing.has("frontend/vite.config.mjs"), false);
+    assert.equal(existing.get("frontend/vite.config.ts"), "export default {};");
     console.log("Project export tests passed: invalid ID, ownership scoping, ZIP structure, latest source and visual editor state.");
   } finally {
     Project.findOne = originalFindOne;

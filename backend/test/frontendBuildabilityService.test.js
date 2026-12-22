@@ -154,3 +154,32 @@ test("clean and non-zero worker exits reject safely and release each concurrency
   await rejectsWithCode(checkFrontendBuildability(baseFiles(), { workerFactory: fakeWorkerFactory([], 1) }), "FRONTEND_BUILD_CHECK_UNAVAILABLE");
 });
 
+
+test("empty CSS background URLs are repaired without masking missing modules or assets", async () => {
+  const { repairEmptyCssReferences } = require("../src/generation/repairs/missingStylesheets");
+  const css = "frontend/src/styles.css";
+  const files = baseFiles({ [css]: 'a{background-image:url("")} b{background:url( )} c{content:"url()"}' });
+  await assert.rejects(checkFrontendBuildability(files), /Empty url-token/);
+  const repaired = repairEmptyCssReferences(files);
+  assert.equal(repaired.find((file) => file.path === css).content, 'a{background-image:none} b{background:none} c{content:"url()"}');
+  await checkFrontendBuildability(repaired);
+  const missing = baseFiles({ [css]: 'a{background:url("./absent.svg")}' });
+  assert.equal(repairEmptyCssReferences(missing), missing);
+  await rejectsWithCode(checkFrontendBuildability(missing), "FRONTEND_BUILD_IMPORT_UNRESOLVED");
+  const js = baseFiles({ "frontend/src/main.jsx": 'import "";' });
+  await assert.rejects(checkFrontendBuildability(repairEmptyCssReferences(js)), /Empty import-statement/);
+});
+
+test("empty stylesheet imports are removed without rewriting real imports or strings", async () => {
+  const { repairEmptyCssReferences } = require("../src/generation/repairs/missingStylesheets");
+  const css = "frontend/src/styles.css";
+  const keep = `@import "./palette.css"; a::before{content:'@import "";'}`;
+  const files = baseFiles({ [css]: `@import url(''); @import ""; @import url(); ${keep}`, "frontend/src/palette.css": "body{color:red}" });
+  await assert.rejects(checkFrontendBuildability(files), /Empty import-rule/);
+  const repaired = repairEmptyCssReferences(files);
+  assert.equal(repaired.find((file) => file.path === css).content.trim(), keep);
+  await checkFrontendBuildability(repaired);
+  const missing = baseFiles({ [css]: '@import "./missing.css";' });
+  assert.equal(repairEmptyCssReferences(missing), missing);
+  await rejectsWithCode(checkFrontendBuildability(missing), "FRONTEND_BUILD_IMPORT_UNRESOLVED");
+});

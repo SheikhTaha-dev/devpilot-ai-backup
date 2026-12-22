@@ -135,6 +135,7 @@ const projectSchema = new mongoose.Schema(
       default: "draft",
     },
     generationStartedAt: { type: Date, default: null },
+    generationCheckpoint: { type: String, select: false },
     generationRunId: { type: String, default: "", select: false },
     generationClientRequestId: { type: String, trim: true, maxlength: 120, default: "", select: false },
     generationCancellationRequested: { type: Boolean, default: false, select: false },

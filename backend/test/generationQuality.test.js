@@ -3995,3 +3995,11 @@ test("follow-up merging rejects malformed or unsafe file updates", () => {
   });
   assert.equal(validateGeneratedProject(incompleteMerged).valid, false);
 });
+
+test("unrelated fixed-width elements across separate rows cannot cause a navigation overflow", () => {
+  const candidate = generatedProject({ styled: true });
+  candidate.files.find((file) => file.path === "frontend/src/App.jsx").content = 'export default function App(){return <main><nav className="row"><a className="tab">One</a></nav><nav className="row"><a className="tab">Two</a></nav><footer><a className="tab">Three</a></footer></main>}';
+  candidate.files.find((file) => file.path === "frontend/src/style.css").content += " .row {display:flex;gap:16px} .tab{min-width:240px}";
+  const result = validateCandidate(candidate, { requirements: { devices: ["Mobile"] } });
+  assert.equal(result.blockingIssues.some((issue) => issue.code === "RESPONSIVE_FLEX_OVERFLOW"), false);
+});

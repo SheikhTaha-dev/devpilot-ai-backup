@@ -336,6 +336,18 @@ const tests = [
   ["OPENAI environment reference", () => { const x = makeValidProject(); x.files[5].content = "const apiKey = process.env.OPENAI_API_KEY;"; expectValid("OPENAI environment reference", x); }],
   ["ANTHROPIC environment reference", () => { const x = makeValidProject(); x.files[5].content = "const apiKey = process.env.ANTHROPIC_API_KEY;"; expectValid("ANTHROPIC environment reference", x); }],
   ["JWT environment reference", () => { const x = makeValidProject(); x.files[5].content = "const jwtSecret = process.env.JWT_SECRET;"; expectValid("JWT environment reference", x); }],
+  ["MongoDB contract descriptions are not literal credentials", () => {
+    const x = makeValidProject();
+    x.files[6].content = "export const contract = { serverEnvironment: { MONGODB_URI: 'Optional MongoDB connection URI; an unset or example value is not a connected database.' } };";
+    expectValid("MongoDB environment description", x);
+  }],
+  ["MongoDB descriptions cannot hide credentials", () => {
+    for (const value of ["Optional", "Optional MongoDB URI: mongodb://user:pass@host/db", "Optional MongoDB URI" + "' + 'private", "live-db-password"]) {
+      const x = makeValidProject();
+      x.files[6].content = "const config = { MONGODB_URI: '" + value + "' };";
+      expectInvalid("unsafe MongoDB value", x, "SENSITIVE_CONTENT");
+    }
+  }],
   ["MongoDB environment reference", () => { const x = makeValidProject(); x.files[5].content = "const mongoUri = process.env.MONGODB_URI;"; expectValid("MongoDB environment reference", x); }],
   ["database environment reference", () => { const x = makeValidProject(); x.files[5].content = "const databaseUrl = process.env.DATABASE_URL;"; expectValid("database environment reference", x); }],
   ["environment reference assigned to matching constant", () => { const x = makeValidProject(); x.files[5].content = "const MONGODB_URI = process.env.MONGODB_URI;"; expectValid("environment reference assigned to matching constant", x); }],

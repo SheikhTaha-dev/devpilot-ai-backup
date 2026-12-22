@@ -21,6 +21,7 @@ import {
   resolveWorkspaceProjectId,
   shouldCollapseWorkspaceMessage,
   shouldReconcileWorkspaceGeneration,
+  recoverInitialGeneration,
   shouldStartInitialGeneration,
 } from '../src/pages/Workspace/workspaceState.js'
 
@@ -251,4 +252,20 @@ test('long user messages are eligible for presentation-only collapse', () => {
   assert.equal(shouldCollapseWorkspaceMessage({ role: 'assistant', content: 'x'.repeat(500) }), false)
   assert.equal(shouldCollapseWorkspaceMessage({ role: 'user', content: 'x'.repeat(321) }), true)
   assert.equal(shouldCollapseWorkspaceMessage({ role: 'user', content: 'line one\nline two\nline three\nline four' }), true)
+})
+
+test('initial submission owns status until the POST settles, then polling resumes for active builds', () => {
+  const project = { generationStatus: 'generating' }
+  assert.equal(shouldReconcileWorkspaceGeneration(project, true), false)
+  assert.equal(shouldReconcileWorkspaceGeneration(project, false), true)
+})
+
+test('lost responses and concurrent builds recover saved state without resubmitting', async () => {
+  const completed = { generationStatus: 'completed', generatedFiles: [{ path: 'index.html', content: 'ok' }] }
+  const active = { generationStatus: 'generating' }
+  assert.equal(await recoverInitialGeneration(new TypeError('network'), async () => completed), completed)
+  assert.equal(await recoverInitialGeneration({ code: 'GENERATION_IN_PROGRESS' }, async () => active), active)
+  assert.equal(await recoverInitialGeneration({ code: 'GENERATION_CANCELLED' }, async () => completed), null)
+  assert.equal(await recoverInitialGeneration({}, async () => ({ generationStatus: 'failed' })), null)
+  assert.equal(await recoverInitialGeneration({}, async () => { throw new Error('offline') }), null)
 })

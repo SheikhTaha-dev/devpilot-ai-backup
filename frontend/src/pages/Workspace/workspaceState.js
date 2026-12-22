@@ -121,8 +121,21 @@ export function shouldStartInitialGeneration(project, hasAttempted) {
   return project.generationStatus === 'ready'
 }
 
-export function shouldReconcileWorkspaceGeneration(project) {
-  return project?.generationStatus === 'generating'
+export function shouldReconcileWorkspaceGeneration(project, initialSubmitting = false) {
+  // A GET can beat the initial POST to the server and return the previous attempt.
+  return !initialSubmitting && project?.generationStatus === 'generating'
+}
+
+export async function recoverInitialGeneration(error, readProject) {
+  if (error?.code && error.code !== 'GENERATION_IN_PROGRESS') return null
+  try {
+    const saved = await readProject()
+    if (saved?.generationStatus === 'generating') return saved
+    if (saved?.generationStatus === 'completed' && getWorkspaceSourceFiles(saved.generatedFiles).length) return saved
+  } catch {
+    // Preserve the original generation error and reference if the status read also fails.
+  }
+  return null
 }
 
 export function isStaleFollowUpTerminalSnapshot(project, messages, activeClientMessageId = '') {

@@ -1026,3 +1026,93 @@ test("overall verification status remains partial for unresolved declarations", 
   assert.equal(invalid.valid, false);
   assert.equal(invalid.status, "invalid");
 });
+
+test("optional MongoDB helpers must guard and connect with the same URI", () => {
+  const generationPlan = buildGenerationPlan({
+    project: { prompt: "Build a portfolio with MongoDB data persistence." },
+    requirements: { projectType: "Portfolio", targetAudience: "Clients", pages: ["Home"], features: [], devices: ["Desktop"] },
+  });
+  const source = `
+    import mongoose from "mongoose";
+    function readUri() {
+      return typeof process.env.MONGODB_URI === "string" ? process.env.MONGODB_URI.trim() : "";
+    }
+    export async function connectDatabase() {
+      const uri = readUri();
+      if (!uri) return null;
+      await mongoose.connect(uri);
+    }
+  `;
+  const check = (content) => evaluateBackendCapabilityEvidence({
+    generationPlan, files: [{ path: "backend/src/server.js", content }], backendEntrypoint: "backend/src/server.js",
+  }).valid;
+  assert.equal(check(source), true);
+  assert.equal(check(source.replace("connect(uri)", "connect(other)")), false);
+  assert.equal(check(source.replace("if (!uri) return null;", "")), false);
+  assert.equal(check(source.replace("MONGODB_URI.trim", "OTHER.trim")), false);
+});
+
+test("recognizes registered Mongoose schemas separately from verified contract fields", () => {
+  const generationPlan = buildGenerationPlan({
+    project: { prompt: "Build a portfolio with MongoDB data persistence." },
+    requirements: { projectType: "Portfolio", targetAudience: "Clients", pages: ["Home"], features: [], devices: ["Desktop"] },
+  });
+  const source = 'import mongo from "mongoose"; export const schema = new mongo.Schema({title:String}); export const Post = mongo.models.Post || mongo.model("Post", schema);';
+  const check = (content) => evaluateBackendCapabilityEvidence({
+    generationPlan, files: [{ path: "backend/src/server.js", content }], backendEntrypoint: "backend/src/server.js",
+  }).valid;
+  assert.equal(check(source), true);
+  for (const invalid of ["other.Schema", "mongo.Fake"]) assert.equal(check(source.replace("mongo.Schema", invalid)), false);
+  assert.equal(check(source.replace(", schema)", ", missing)")), false);
+  assert.equal(check(source.replace("mongo.models.Post", "mongo.models.User")), false);
+  assert.equal(check(source.replace("title:String", "")), false);
+});
+
+test("static Express path arrays and terminal error handlers preserve route evidence", () => {
+  const backendEntrypoint = "backend/src/server.js";
+  const source = 'import express from "express"; import { missing, errors } from "./errors.js"; const app=express(); app.get(["/about","/faq"],(req,res)=>res.send("Store")); app.use(missing); app.use(errors); app.listen(5000);';
+  const files = [{ path: backendEntrypoint, content: source }, { path: "backend/src/errors.js", content: 'export function missing(req,res,next){next(new HttpError(404))} export function errors(err,req,res,next){return res.status(500).json({message:"Failed"})}' }];
+  const facts = () => collectBackendRouteFacts({ files, backendEntrypoint });
+  assert.deepEqual(facts().ambiguities, []);
+  assert.deepEqual(facts().routes.map((route) => route.path).sort(), ["/about", "/faq"]);
+  files[1].content = files[1].content.replace("return res.status", "res.status");
+  assert.deepEqual(facts().ambiguities, []);
+  files[0].content = source.replace('"/faq"', "unknownPath");
+  assert.ok(facts().ambiguities.length);
+  files[0].content = source;
+  files[1].content = files[1].content.replace("next(new HttpError(404))", "unknown(req,res,next)");
+  assert.ok(facts().ambiguities.length);
+});
+
+test("only invoked schema factories establish persistence", () => {
+  const generationPlan = buildGenerationPlan({
+    project: { prompt: "Build a portfolio with MongoDB data persistence." },
+    requirements: { projectType: "Portfolio", targetAudience: "Clients", pages: ["Home"], features: [], devices: ["Desktop"] },
+    showcaseMode: true,
+  });
+  const path = "backend/src/server.js";
+  const source = 'import mongoose from "mongoose"; function productModel(){const schema = new mongoose.Schema({name:String});return mongoose.models.Product || mongoose.model("Product",schema)}';
+  const check = (content) => evaluateBackendCapabilityEvidence({ generationPlan, files: [{ path, content }], backendEntrypoint: path }).valid;
+  assert.equal(check(source), false);
+  assert.equal(check(source + " export const Product = productModel();"), true);
+  const direct = 'import mongoose from "mongoose";const schema = new mongoose.Schema({name:String});';
+  assert.equal(check(direct + 'export default mongoose.models.Product || mongoose.model("Product", schema);'), true);
+  assert.equal(check(direct + 'export default mongoose.models.Product || mongoose.model("Product", unrelated);'), false);
+});
+
+test("header setters and conditional static documents are distinct from dynamic API routing", () => {
+  const path = "backend/src/server.js";
+  const source = [
+    "import express from 'express'; const app = express();",
+    "app.use('/api', (req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });",
+    "app.get('/api/items', (req,res)=>res.json([]));",
+    "if (exists) { app.use(express.static(dir)); app.get(/^\\/(?:about|faq)?\\/?$/, (req,res)=>res.sendFile(index)); }",
+    "app.listen(5000);",
+  ].join("\n");
+  const check = (content) => collectBackendRouteFacts({ files: [{ path, content }], backendEntrypoint: path });
+  assert.deepEqual(check(source).ambiguities, []);
+  assert.deepEqual(check(source).routes.map((route) => route.path), ["/api/items"]);
+  assert.ok(check(source.replace("about|faq", "api|faq")).ambiguities.length);
+  assert.ok(check(source.replace("next();", "dispatch(req,res);")).ambiguities.length);
+  assert.ok(check(source.replace("sendFile", "json")).ambiguities.length);
+});
